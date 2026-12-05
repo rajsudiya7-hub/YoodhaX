@@ -1,2 +1,0 @@
-functions.yoddhax = { verify_jwt = false }
-functions.market-api = { verify_jwt = false }
