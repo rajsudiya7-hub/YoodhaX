@@ -94,3 +94,16 @@ type ExtractedRule = {
 };
 
 // Metrics extracted from an uploaded chart image
+
+export default function OTCMarketDashboard() {
+  return (
+    <main className="min-h-screen bg-[#0d0d1a] flex items-center justify-center p-6 text-center">
+      <section className="max-w-md space-y-3">
+        <h1 className="text-xl font-semibold text-[#FFD700]">OTC Market Dashboard</h1>
+        <p className="text-sm text-gray-300">
+          {"The full dashboard component is missing from src/pages/OTCMarketDashboard.tsx. The committed file only contains its type definitions. Restore the complete component to replace this placeholder."}
+        </p>
+      </section>
+    </main>
+  );
+}
