@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { createWorker } from "tesseract.js";
-import { Loader2, AlertTriangle, TrendingUp, TrendingDown, Shield, Zap, Activity, Layers, Image as ImageIcon, Cpu } from "lucide-react";
+import { Loader2, AlertTriangle, TrendingUp, TrendingDown, Shield, Zap, Activity, Layers, Image as ImageIcon, Brain } from "lucide-react";
 
 // ============================================
 // TYPES
@@ -37,21 +37,6 @@ type AutoPattern = {
   bestOutcome: Signal;
 };
 
-// Self-taught chart pattern — the AI observes the full visible chart and builds
-// its own candle-sequence patterns (color + relative size + wick), tracking what
-// candle tends to follow and whether trading it won or lost.
-type ChartPattern = {
-  key: string;
-  green: number;
-  red: number;
-  neutral: number;
-  wins: number;
-  losses: number;
-  occurrences: number;
-  confidence: number;
-  bestOutcome: Signal;
-};
-
 type Brain = {
   memories: Memory[];
   trades: Array<{ pattern: string; result: Outcome; price: number }>;
@@ -59,8 +44,6 @@ type Brain = {
   structure: Array<{ label: Structure; y: number; candleId: number }>;
   autoPatterns: AutoPattern[];
   extractedRules: ExtractedRule[];
-  customPatterns: CustomPatternMemory[];
-  chartPatterns: ChartPattern[];
   winRate: number;
 };
 
@@ -80,10 +63,6 @@ type SNRLevel = {
   touches: number;
   price: number | null;
   label: string;
-  isRound: boolean;
-  isMajor: boolean;
-  behavior: "NONE" | "BOUNCE" | "BREAK";
-  strength: number;
 };
 
 type PatternFlags = {
@@ -91,51 +70,9 @@ type PatternFlags = {
   breakdown: { detected: boolean; level: string };
   wickRejection: { detected: boolean; direction: "CALL" | "PUT"; count: number };
   confluence: { score: number; points: string[] };
-  trap: { detected: boolean; type: string; direction: "CALL" | "PUT" };
+  trap: { detected: boolean; type: string; direction: "CALL" | "PUT"; score: number; confirmations: string[] };
   autoPrediction: { prediction: Signal; confidence: number; matched: string };
   extractedRule: { detected: boolean; rule: string; direction: "CALL" | "PUT"; confidence: number };
-  customPattern: CustomPatternResult;
-  synthetic: { prediction: Signal; confidence: number; matched: string };
-};
-
-// A single logic's contribution to the combined CALL/PUT score
-type ScoreContribution = {
-  logic: string;
-  direction: "CALL" | "PUT";
-  weight: number;
-  detail: string;
-};
-
-// Identifies a participating rule for outcome learning
-type ParticipatingRule = {
-  type: "MEMORY" | "AUTO_PATTERN" | "EXTRACTED_RULE" | "CUSTOM_PATTERN" | "SYNTH_PATTERN";
-  id: string;
-  key?: string;
-  direction: "CALL" | "PUT";
-};
-
-// Adaptive memory for the image-derived custom pattern rules.
-// Tracks per-rule win/loss so the engine can learn and blacklist failing setups.
-type CustomPatternMemory = {
-  key: string;
-  name: string;
-  wins: number;
-  losses: number;
-  occurrences: number;
-  blacklisted: boolean;
-};
-
-// Live evaluation of the custom (whiteboard) pattern engine for the current chart
-type CustomPatternResult = {
-  detected: boolean;
-  name: string;
-  key: string;
-  direction: "CALL" | "PUT";
-  confidence: number;
-  atLevel: boolean;
-  vPattern: boolean;
-  blacklisted: boolean;
-  notes: string[];
 };
 
 // Image-extracted pattern with exact visual metrics
@@ -189,48 +126,13 @@ const REVERSE_LOSS_STREAK = 2;
 
 const SNR_CLUSTER_PROXIMITY_PX = 8;
 const SNR_MAX_LEVELS = 8;
-const SNR_MIN_TOUCHES = 2;
 const AUTO_PATTERN_MIN_LENGTH = 2;
 const AUTO_PATTERN_MAX_LENGTH = 4;
 const AUTO_PATTERN_MIN_OCCURRENCES = 2;
 
-const ANALYSIS_INTERVAL_MS = 800;
-
-// Combined confidence threshold — signal fires only when the dominant side
-// exceeds this percentage of the total weighted evidence
-const SIGNAL_THRESHOLD = 58;
-// Minimum total weighted evidence required before any signal is considered
-const MIN_TOTAL_EVIDENCE = 4;
-
-// 1-MINUTE CANDLE CYCLE — the engine analyzes every forming 1-minute candle and
-// releases a fresh signal the moment a NEW candle opens (wall-clock :00 seconds),
-// then automatically repeats for the next candle.
-const CANDLE_PERIOD_MS = 60000; // one 1-minute candle
-// The AI keeps a rolling 1-minute-46-second observation window of votes so each
-// decision reflects human-like context spanning the current and previous candle.
-const ANALYSIS_HOLD_MS = 106000; // 1 min 46 sec
-// A signal is released only within this tolerance right after a new candle opens.
-const ENTRY_TOLERANCE_MS = 2500;
-// Across the observation window the candidate direction must stay consistent at
-// least this percentage of the decided ticks before a signal is confirmed.
-const WINDOW_CONSENSUS_MIN = 60;
-
-// SELF-LEARNING BLACKLIST — a custom pattern is suppressed once it has enough
-// decided trades and its loss rate crosses this threshold.
-const CUSTOM_BLACKLIST_MIN_OCCURRENCES = 4;
-const CUSTOM_BLACKLIST_LOSS_RATE = 0.6;
-
-// Friendly labels for the image-derived custom pattern keys
-const CUSTOM_LABELS: Record<string, string> = {
-  HFLIP_RES: "Green→Red Flip @ Resistance",
-  HFLIP_SUP: "Red→Green Card @ Support",
-  WICK_RES: "Long-Wick Breaker @ Resistance",
-  WICK_SUP: "Long-Wick Breaker @ Support",
-  DOJI_RES: "Doji Breaker @ Resistance",
-  DOJI_SUP: "Doji Breaker @ Support",
-  BOUNCE_SUP: "Support Bounce Continuation",
-  BOUNCE_RES: "Resistance Bounce Continuation",
-};
+const SCAN_INTERVAL_MS = 300;
+const MANUAL_SCAN_ITERATIONS = 15;
+const AUTO_SCAN_MAX_ITERATIONS = 50;
 
 const token = (c: Candle) => `${c.color[0]}-${c.shape}`;
 const roundNumber = (p: number) => /(?:000|500)$/.test(p.toFixed(5));
@@ -335,10 +237,8 @@ function calculateZigZag(
 }
 
 // ============================================
-// AUTO LEVEL DETECTION SYSTEM
-// Automatically detects Support/Resistance from swing highs/lows,
-// classifies major vs minor by touch count, detects psychological round-number
-// levels, and checks break/bounce behavior against the latest candle.
+// AUTO HORIZONTAL SUPPORT & RESISTANCE LEVELS
+// Groups ZigZag pivots into clusters and adds round number SNR
 // ============================================
 
 function calculateSNRLevels(
@@ -347,88 +247,39 @@ function calculateSNRLevels(
   prices: number[],
 ): SNRLevel[] {
   const levels: SNRLevel[] = [];
-  const latest = candles.at(-1);
 
-  // --- Cluster HIGH pivots → resistance levels ---
-  const highClusters: { y: number; touches: number; candleIds: number[] }[] = [];
+  // Cluster HIGH pivots → resistance levels
+  const highClusters: { y: number; touches: number }[] = [];
   for (const p of zigzag.filter((z) => z.type === "HIGH")) {
     const cluster = highClusters.find((c) => Math.abs(c.y - p.y) < SNR_CLUSTER_PROXIMITY_PX);
     if (cluster) {
       cluster.y = (cluster.y * cluster.touches + p.y) / (cluster.touches + 1);
       cluster.touches++;
-      cluster.candleIds.push(p.candleId);
     } else {
-      highClusters.push({ y: p.y, touches: 1, candleIds: [p.candleId] });
+      highClusters.push({ y: p.y, touches: 1 });
     }
   }
 
-  // --- Cluster LOW pivots → support levels ---
-  const lowClusters: { y: number; touches: number; candleIds: number[] }[] = [];
+  // Cluster LOW pivots → support levels
+  const lowClusters: { y: number; touches: number }[] = [];
   for (const p of zigzag.filter((z) => z.type === "LOW")) {
     const cluster = lowClusters.find((c) => Math.abs(c.y - p.y) < SNR_CLUSTER_PROXIMITY_PX);
     if (cluster) {
       cluster.y = (cluster.y * cluster.touches + p.y) / (cluster.touches + 1);
       cluster.touches++;
-      cluster.candleIds.push(p.candleId);
     } else {
-      lowClusters.push({ y: p.y, touches: 1, candleIds: [p.candleId] });
+      lowClusters.push({ y: p.y, touches: 1 });
     }
   }
 
-  // Helper: detect break vs bounce behavior
-  const detectBehavior = (levelY: number, type: "SUPPORT" | "RESISTANCE"): "NONE" | "BOUNCE" | "BREAK" => {
-    if (!latest) return "NONE";
-    if (type === "RESISTANCE") {
-      // Break: candle closed above resistance
-      if (latest.bodyTop < levelY - BREAKDOWN_TOLERANCE_PX && latest.closeY < levelY) return "BOUNCE";
-      if (latest.closeY < levelY && latest.top > levelY) return "BOUNCE"; // wick rejection
-      if (latest.closeY > levelY + BREAKDOWN_TOLERANCE_PX) return "BREAK";
-    } else {
-      // Break: candle closed below support
-      if (latest.bodyBottom > levelY + BREAKDOWN_TOLERANCE_PX && latest.closeY > levelY) return "BOUNCE";
-      if (latest.closeY > levelY && latest.bottom < levelY) return "BOUNCE"; // wick rejection
-      if (latest.closeY < levelY - BREAKDOWN_TOLERANCE_PX) return "BREAK";
-    }
-    return "NONE";
-  };
-
-  // Build resistance levels — only levels with SNR_MIN_TOUCHES or more distinct touches
   for (const c of highClusters) {
-    if (c.touches < SNR_MIN_TOUCHES) continue;
-    const isMajor = c.touches >= 3;
-    const behavior = detectBehavior(Math.round(c.y), "RESISTANCE");
-    levels.push({
-      y: Math.round(c.y),
-      type: "RESISTANCE",
-      touches: c.touches,
-      price: null,
-      label: `${isMajor ? "Major " : ""}R (${c.touches}x)`,
-      isRound: false,
-      isMajor,
-      behavior,
-      strength: Math.min(c.touches * 20, 100),
-    });
+    levels.push({ y: Math.round(c.y), type: "RESISTANCE", touches: c.touches, price: null, label: `R (${c.touches}x)` });
   }
-
-  // Build support levels — only levels with SNR_MIN_TOUCHES or more distinct touches
   for (const c of lowClusters) {
-    if (c.touches < SNR_MIN_TOUCHES) continue;
-    const isMajor = c.touches >= 3;
-    const behavior = detectBehavior(Math.round(c.y), "SUPPORT");
-    levels.push({
-      y: Math.round(c.y),
-      type: "SUPPORT",
-      touches: c.touches,
-      price: null,
-      label: `${isMajor ? "Major " : ""}S (${c.touches}x)`,
-      isRound: false,
-      isMajor,
-      behavior,
-      strength: Math.min(c.touches * 20, 100),
-    });
+    levels.push({ y: Math.round(c.y), type: "SUPPORT", touches: c.touches, price: null, label: `S (${c.touches}x)` });
   }
 
-  // --- Round number psychological levels — only major .000 and .500 within visible chart ---
+  // Add round number SNR levels using price-to-Y estimation
   if (prices.length >= 2 && candles.length >= 2) {
     const minPrice = Math.min(...prices);
     const maxPrice = Math.max(...prices);
@@ -441,56 +292,19 @@ function calculateSNRLevels(
         const pricePerPixel = priceRange / yRange;
         const currentPrice = prices[prices.length - 1];
         const latestCandle = candles[candles.length - 1];
-
-        // Only major psychological levels: .000 and .500
-        const roundTargets = new Set<number>();
-        for (const interval of [0.001, 0.0005]) {
-          const base = Math.round(currentPrice / interval) * interval;
-          for (const offset of [-interval, 0, interval]) {
-            const target = Math.round((base + offset) * 1e6) / 1e6;
-            if (target > 0 && /(?:000|500)$/.test(target.toFixed(5))) roundTargets.add(target);
-          }
-        }
-
-        for (const target of roundTargets) {
+        const roundBase = Math.round(currentPrice / 0.001) * 0.001;
+        for (const target of [roundBase - 0.001, roundBase, roundBase + 0.001, roundBase - 0.0005, roundBase + 0.0005]) {
+          if (target <= 0) continue;
           const y = Math.round(latestCandle.closeY - (target - currentPrice) / pricePerPixel);
-          // Only draw if within the visible chart area
-          if (y < 0 || y > yRange + minTop) continue;
-          if (levels.some((l) => Math.abs(l.y - y) < SNR_CLUSTER_PROXIMITY_PX)) continue;
-
-          // Count actual candle touches at this level
-          let touchCount = 0;
-          for (const c of candles) {
-            if (Math.abs(c.top - y) < SNR_CLUSTER_PROXIMITY_PX || Math.abs(c.bottom - y) < SNR_CLUSTER_PROXIMITY_PX) touchCount++;
+          if (y >= -20 && y <= yRange + minTop + 20 && !levels.some((l) => Math.abs(l.y - y) < SNR_CLUSTER_PROXIMITY_PX)) {
+            levels.push({ y, type: target > currentPrice ? "RESISTANCE" : "SUPPORT", touches: 1, price: target, label: `Round ${target.toFixed(5)}` });
           }
-          if (touchCount < 1) continue; // skip if no candle is near this round number
-
-          const behavior = detectBehavior(y, target > currentPrice ? "RESISTANCE" : "SUPPORT");
-          const isMajor = true; // .000 and .500 are always major
-          levels.push({
-            y,
-            type: target > currentPrice ? "RESISTANCE" : "SUPPORT",
-            touches: touchCount,
-            price: target,
-            label: `Round ${target.toFixed(5)} (${touchCount}x)`,
-            isRound: true,
-            isMajor,
-            behavior,
-            strength: Math.min(touchCount * 20, 100),
-          });
         }
       }
     }
   }
 
-  // Sort by strength (touches × type weight) and return top levels
-  // Major levels always rank above minor; round numbers rank by touch count
-  return levels
-    .sort((a, b) => {
-      if (a.isMajor !== b.isMajor) return a.isMajor ? -1 : 1;
-      return b.touches - a.touches;
-    })
-    .slice(0, SNR_MAX_LEVELS);
+  return levels.sort((a, b) => b.touches - a.touches).slice(0, SNR_MAX_LEVELS);
 }
 
 // ============================================
@@ -531,86 +345,6 @@ function getAutoPrediction(candles: Candle[], brain: Brain): { prediction: Signa
     }
   }
   return { prediction: "WAIT", confidence: 0, matched: "" };
-}
-
-// ============================================
-// FULL-CHART VISION — SELF-TAUGHT PATTERN ENGINE
-// The AI observes the ENTIRE visible chart, not just the last few candles, and
-// builds its own candle-sequence patterns from what it sees. Each candle is
-// encoded relative to the whole chart (color, size vs the chart average, and
-// wick dominance), so the engine "understands" the shape of the chart the way a
-// human eye does and remembers which formations tend to precede a green/red move.
-// ============================================
-
-// Normalized, chart-aware token: color + relative body size + wick dominance
-function chartToken(c: Candle, avgBody: number): string {
-  const sizeCat = c.body > avgBody * 1.4 ? "LG" : c.body < avgBody * 0.6 ? "SM" : "MD";
-  const wickCat = c.upperRatio > 1.3 ? "UW" : c.lowerRatio > 1.3 ? "LW" : "NW";
-  return `${c.color[0]}${sizeCat}${wickCat}`;
-}
-
-// Observe the chart on every newly completed candle and self-create patterns.
-// Runs incrementally on the tail windows (length 3-5) that end at the latest
-// candle, but normalizes each candle against the FULL visible chart average so
-// the learned patterns reflect the whole picture. Called once per new candle.
-function observeChart(candles: Candle[], brain: Brain): void {
-  if (candles.length < 4) return;
-  const avgBody = candles.reduce((sum, c) => sum + c.body, 0) / candles.length || 1;
-  for (let len = 3; len <= 5; len++) {
-    if (candles.length < len + 1) continue;
-    const seq = candles.slice(-(len + 1));
-    const outcome = seq[len];
-    if (outcome.color === "NEUTRAL") continue;
-    const key = seq.slice(0, len).map((c) => chartToken(c, avgBody)).join(">");
-    let pattern = brain.chartPatterns.find((p) => p.key === key);
-    if (!pattern) {
-      pattern = { key, green: 0, red: 0, neutral: 0, wins: 0, losses: 0, occurrences: 0, confidence: 0, bestOutcome: "WAIT" };
-      brain.chartPatterns.push(pattern);
-    }
-    pattern.occurrences++;
-    if (outcome.color === "GREEN") pattern.green++;
-    else if (outcome.color === "RED") pattern.red++;
-    else pattern.neutral++;
-    const decided = pattern.green + pattern.red;
-    pattern.confidence = decided > 0 ? (Math.max(pattern.green, pattern.red) / decided) * 100 : 0;
-    pattern.bestOutcome = pattern.green > pattern.red ? "CALL" : pattern.red > pattern.green ? "PUT" : "WAIT";
-  }
-  // Cap the self-taught library so it never grows unbounded — keep the most-seen
-  if (brain.chartPatterns.length > 400) {
-    brain.chartPatterns.sort((a, b) => b.occurrences - a.occurrences);
-    brain.chartPatterns = brain.chartPatterns.slice(0, 400);
-  }
-}
-
-// Match the current chart tail against the AI's self-taught patterns.
-function getSyntheticPrediction(candles: Candle[], brain: Brain): { prediction: Signal; confidence: number; matched: string } {
-  if (candles.length < 3) return { prediction: "WAIT", confidence: 0, matched: "" };
-  const avgBody = candles.reduce((sum, c) => sum + c.body, 0) / candles.length || 1;
-  for (let len = 5; len >= 3; len--) {
-    if (candles.length < len) continue;
-    const key = candles.slice(-len).map((c) => chartToken(c, avgBody)).join(">");
-    const pattern = brain.chartPatterns.find((p) => p.key === key && p.occurrences >= 3);
-    if (pattern && pattern.bestOutcome !== "WAIT" && pattern.confidence >= 60) {
-      // Bias confidence by the pattern's real trade record when it has one
-      const decided = pattern.wins + pattern.losses;
-      const record = decided > 0 ? pattern.wins / decided : 0.5;
-      const confidence = Math.min(95, pattern.confidence * (0.7 + record * 0.6));
-      return { prediction: pattern.bestOutcome, confidence, matched: `${len}-candle self-taught (${pattern.occurrences}x)` };
-    }
-  }
-  return { prediction: "WAIT", confidence: 0, matched: "" };
-}
-
-// Get the participating self-taught pattern keys for the current tail (for outcome learning)
-function getSyntheticParticipants(candles: Candle[]): string[] {
-  if (candles.length < 3) return [];
-  const avgBody = candles.reduce((sum, c) => sum + c.body, 0) / candles.length || 1;
-  const keys: string[] = [];
-  for (let len = 3; len <= 5; len++) {
-    if (candles.length < len) continue;
-    keys.push(candles.slice(-len).map((c) => chartToken(c, avgBody)).join(">"));
-  }
-  return keys;
 }
 
 // ============================================
@@ -679,40 +413,58 @@ function detectConfluence(candles: Candle[], zigzag: ZigZagPoint[], price: numbe
 // HUMAN-BRAIN OTC TRAP DETECTION
 // ============================================
 
-function detectTraps(candles: Candle[], zigzag: ZigZagPoint[]): { detected: boolean; type: string; direction: "CALL" | "PUT" } {
-  if (candles.length < 4 || zigzag.length < 2) return { detected: false, type: "", direction: "CALL" };
+function detectTraps(candles: Candle[], zigzag: ZigZagPoint[]): { detected: boolean; type: string; direction: "CALL" | "PUT"; score: number; confirmations: string[] } {
+  const noTrap = { detected: false, type: "", direction: "CALL" as const, score: 0, confirmations: [] as string[] };
+  if (candles.length < 5 || zigzag.length < 2) return noTrap;
+
   const latest = candles.at(-1)!;
-  const recentHighs = zigzag.filter((p) => p.type === "HIGH").slice(-2);
-  const recentLows = zigzag.filter((p) => p.type === "LOW").slice(-2);
+  const previous = candles.slice(-4, -1);
+  const recentHighs = zigzag.filter((p) => p.type === "HIGH").slice(-3);
+  const recentLows = zigzag.filter((p) => p.type === "LOW").slice(-3);
+  const priorGreens = previous.filter((c) => c.color === "GREEN").length;
+  const priorReds = previous.filter((c) => c.color === "RED").length;
 
+  // A valid trap needs a sweep beyond a prior swing and a close back inside it.
   for (const high of recentHighs) {
-    if (latest.top < high.y - BREAKDOWN_TOLERANCE_PX && latest.closeY > high.y + BREAKDOWN_TOLERANCE_PX)
-      return { detected: true, type: "Fake Breakout (Resistance)", direction: "PUT" };
-  }
-  for (const low of recentLows) {
-    if (latest.bottom > low.y + BREAKDOWN_TOLERANCE_PX && latest.closeY < low.y - BREAKDOWN_TOLERANCE_PX)
-      return { detected: true, type: "Fake Breakout (Support)", direction: "CALL" };
-  }
-  for (const high of recentHighs) {
-    if (latest.top < high.y - 5 && latest.bodyTop > high.y)
-      return { detected: true, type: "Liquidity Sweep (Above Resistance)", direction: "PUT" };
-  }
-  for (const low of recentLows) {
-    if (latest.bottom > low.y + 5 && latest.bodyBottom < low.y)
-      return { detected: true, type: "Liquidity Sweep (Below Support)", direction: "CALL" };
+    const swept = latest.top < high.y - BREAKDOWN_TOLERANCE_PX;
+    const closedBackInside = latest.closeY > high.y + BREAKDOWN_TOLERANCE_PX;
+    if (!swept || !closedBackInside) continue;
+    const confirmations: string[] = ["Resistance high swept", "Price closed back below resistance"];
+    let score = 55;
+    if (latest.color === "RED") { score += 15; confirmations.push("Bearish rejection candle"); }
+    if (latest.upperRatio >= 1.2) { score += 10; confirmations.push("Upper-wick rejection"); }
+    if (priorGreens >= 2) { score += 10; confirmations.push("Prior upward crowd-attraction move"); }
+    if (latest.body > 2 && latest.closeY > latest.bodyTop) { score += 5; confirmations.push("Close held inside the level"); }
+    if (score >= 65) return { detected: true, type: "Bull Trap / Failed Breakout Above Resistance", direction: "PUT", score: Math.min(score, 95), confirmations };
   }
 
+  for (const low of recentLows) {
+    const swept = latest.bottom > low.y + BREAKDOWN_TOLERANCE_PX;
+    const closedBackInside = latest.closeY < low.y - BREAKDOWN_TOLERANCE_PX;
+    if (!swept || !closedBackInside) continue;
+    const confirmations: string[] = ["Support low swept", "Price closed back above support"];
+    let score = 55;
+    if (latest.color === "GREEN") { score += 15; confirmations.push("Bullish rejection candle"); }
+    if (latest.lowerRatio >= 1.2) { score += 10; confirmations.push("Lower-wick rejection"); }
+    if (priorReds >= 2) { score += 10; confirmations.push("Prior downward crowd-attraction move"); }
+    if (latest.body > 2 && latest.closeY < latest.bodyBottom) { score += 5; confirmations.push("Close held inside the level"); }
+    if (score >= 65) return { detected: true, type: "Bear Trap / Failed Breakdown Below Support", direction: "CALL", score: Math.min(score, 95), confirmations };
+  }
+
+  // Exhaustion is a secondary setup: require a directional run plus a clear opposite candle.
   const last4 = candles.slice(-4);
   if (last4.length === 4) {
     const first3 = last4.slice(0, 3);
     const allGreen = first3.every((c) => c.color === "GREEN");
     const allRed = first3.every((c) => c.color === "RED");
-    if (allGreen && latest.upper > latest.body * TRAP_WICK_MULTIPLIER)
-      return { detected: true, type: "Exhaustion Wick (Bullish Trend)", direction: "PUT" };
-    if (allRed && latest.lower > latest.body * TRAP_WICK_MULTIPLIER)
-      return { detected: true, type: "Exhaustion Wick (Bearish Trend)", direction: "CALL" };
+    if (allGreen && latest.color === "RED" && latest.upper > latest.body * TRAP_WICK_MULTIPLIER) {
+      return { detected: true, type: "Bullish Exhaustion / Possible Bull Trap", direction: "PUT", score: 68, confirmations: ["Three-candle upward run", "Opposite red candle", "Large upper wick"] };
+    }
+    if (allRed && latest.color === "GREEN" && latest.lower > latest.body * TRAP_WICK_MULTIPLIER) {
+      return { detected: true, type: "Bearish Exhaustion / Possible Bear Trap", direction: "CALL", score: 68, confirmations: ["Three-candle downward run", "Opposite green candle", "Large lower wick"] };
+    }
   }
-  return { detected: false, type: "", direction: "CALL" };
+  return noTrap;
 }
 
 // ============================================
@@ -1032,8 +784,30 @@ function detectCandles(data: Uint8ClampedArray, width: number, height: number): 
         }
       }
       const color: Color = g > r * 1.15 ? "GREEN" : r > g * 1.15 ? "RED" : "NEUTRAL";
-      const bodyTop = top + Math.max(1, Math.floor((bottom - top) * 0.18));
-      const bodyBottom = bottom - Math.max(1, Math.floor((bottom - top) * 0.18));
+      // Candle bodies are usually much wider than their thin wicks. Find rows
+      // occupied by a dense horizontal run instead of guessing a fixed 18% margin.
+      const rowHits = new Uint16Array(height);
+      for (let x = left; x <= right; x++) {
+        for (let y = top; y <= bottom; y++) {
+          const i = (y * width + x) * 4;
+          const isGreen = data[i + 1] > data[i] + 35 && data[i + 1] > data[i + 2] + 25 && data[i + 1] > 80;
+          const isRed = data[i] > data[i + 1] + 35 && data[i] > data[i + 2] + 25 && data[i] > 80;
+          if (isGreen || isRed) rowHits[y]++;
+        }
+      }
+      const bodyThreshold = Math.max(2, Math.ceil((right - left + 1) * 0.45));
+      let bodyTop = -1;
+      let bodyBottom = -1;
+      for (let y = top; y <= bottom; y++) {
+        if (rowHits[y] >= bodyThreshold) {
+          if (bodyTop < 0) bodyTop = y;
+          bodyBottom = y;
+        }
+      }
+      if (bodyTop < 0 || bodyBottom <= bodyTop) {
+        bodyTop = top + Math.max(1, Math.floor((bottom - top) * 0.18));
+        bodyBottom = bottom - Math.max(1, Math.floor((bottom - top) * 0.18));
+      }
       const body = Math.max(1, bodyBottom - bodyTop);
       const upper = Math.max(0, bodyTop - top);
       const lower = Math.max(0, bottom - bodyBottom);
@@ -1053,138 +827,20 @@ function detectCandles(data: Uint8ClampedArray, width: number, height: number): 
 }
 
 // ============================================
-// CUSTOM PATTERN ENGINE — encodes the hand-drawn whiteboard rules
-// H-line (S/R) color-flip entries, "green then red" / "red then green card",
-// long-wick & Doji breakers, bounce continuation, and the V-pattern guard.
-// ============================================
-
-// V-PATTERN GUARD — the rulebook explicitly says the setup does NOT work on a
-// sharp V / inverted-V. Two strong candles of one color immediately reversed by
-// two strong candles of the opposite color is a V spike → block the signal.
-function detectVPattern(candles: Candle[]): boolean {
-  if (candles.length < 4) return false;
-  const [a, b, c, d] = candles.slice(-4);
-  const strong = (k: Candle) => k.body > 12;
-  const invertedV = a.color === "GREEN" && b.color === "GREEN" && c.color === "RED" && d.color === "RED" && strong(b) && strong(c);
-  const vBottom = a.color === "RED" && b.color === "RED" && c.color === "GREEN" && d.color === "GREEN" && strong(b) && strong(c);
-  return invertedV || vBottom;
-}
-
-// Evaluate the current chart against the custom whiteboard rules and return the
-// single strongest matching setup, scaled by its learned win rate.
-function detectCustomPatterns(candles: Candle[], zigzag: ZigZagPoint[], snr: SNRLevel[], brain: Brain): CustomPatternResult {
-  const none: CustomPatternResult = {
-    detected: false, name: "", key: "", direction: "CALL", confidence: 0,
-    atLevel: false, vPattern: false, blacklisted: false, notes: [],
-  };
-  if (candles.length < 3) return none;
-
-  const latest = candles.at(-1)!;
-  const vPattern = detectVPattern(candles);
-
-  // Nearest horizontal H-line (support/resistance) to the latest candle
-  let nearLevel: SNRLevel | null = null;
-  let nearDist = Infinity;
-  for (const lvl of snr) {
-    const d = Math.abs(lvl.type === "SUPPORT" ? lvl.y - latest.bottom : lvl.y - latest.top);
-    if (d < nearDist) { nearDist = d; nearLevel = lvl; }
-  }
-  const atLevel = !!nearLevel && nearDist <= CONFLUENCE_PROXIMITY_PX * 2.5;
-
-  type Candidate = { key: string; name: string; direction: "CALL" | "PUT"; confidence: number; notes: string[] };
-  const candidates: Candidate[] = [];
-
-  // Consecutive same-color run BEFORE the latest candle (the "2 back to back" count)
-  const prior = candles.slice(0, -1);
-  const runColor = prior.at(-1)?.color;
-  let run = 0;
-  for (let i = prior.length - 1; i >= 0; i--) {
-    if (prior[i].color === runColor) run++;
-    else break;
-  }
-
-  // --- Rule 1: H-line color flip — "green then red" / "red then green card" ---
-  if (run >= 1 && runColor && latest.color !== "NEUTRAL" && latest.color !== runColor) {
-    const touchBonus = nearLevel ? Math.min(nearLevel.touches, 3) * 3 : 0;
-    if (runColor === "GREEN" && latest.color === "RED") {
-      const resNear = nearLevel?.type === "RESISTANCE" && atLevel;
-      candidates.push({
-        key: "HFLIP_RES", name: CUSTOM_LABELS.HFLIP_RES, direction: "PUT",
-        confidence: 55 + Math.min(run, 3) * 8 + (resNear ? 12 : 0) + touchBonus,
-        notes: [resNear ? "at resistance H-line" : "trend color flip", `${run} green run → red`],
-      });
-    }
-    if (runColor === "RED" && latest.color === "GREEN") {
-      const supNear = nearLevel?.type === "SUPPORT" && atLevel;
-      candidates.push({
-        key: "HFLIP_SUP", name: CUSTOM_LABELS.HFLIP_SUP, direction: "CALL",
-        confidence: 55 + Math.min(run, 3) * 8 + (supNear ? 12 : 0) + touchBonus,
-        notes: [supNear ? "at support H-line" : "trend color flip", `${run} red run → green`],
-      });
-    }
-  }
-
-  // --- Rule 2: Long-wick / Doji breaker rejection at an H-line ---
-  if (atLevel && nearLevel) {
-    const touchBonus = Math.min(nearLevel.touches, 3) * 4;
-    if (latest.shape === "UPPER_REJECTION" && nearLevel.type === "RESISTANCE") {
-      candidates.push({ key: "WICK_RES", name: CUSTOM_LABELS.WICK_RES, direction: "PUT", confidence: 60 + touchBonus, notes: ["upper wick rejection"] });
-    }
-    if (latest.shape === "LOWER_REJECTION" && nearLevel.type === "SUPPORT") {
-      candidates.push({ key: "WICK_SUP", name: CUSTOM_LABELS.WICK_SUP, direction: "CALL", confidence: 60 + touchBonus, notes: ["lower wick rejection"] });
-    }
-    if (latest.shape === "DOJI") {
-      const dir: "CALL" | "PUT" = nearLevel.type === "RESISTANCE" ? "PUT" : "CALL";
-      candidates.push({ key: dir === "PUT" ? "DOJI_RES" : "DOJI_SUP", name: dir === "PUT" ? CUSTOM_LABELS.DOJI_RES : CUSTOM_LABELS.DOJI_SUP, direction: dir, confidence: 56 + touchBonus, notes: ["doji breaker at level"] });
-    }
-  }
-
-  // --- Rule 3: Confirmed bounce continuation off an H-line ---
-  if (nearLevel && nearLevel.behavior === "BOUNCE") {
-    const dir: "CALL" | "PUT" = nearLevel.type === "SUPPORT" ? "CALL" : "PUT";
-    candidates.push({ key: dir === "CALL" ? "BOUNCE_SUP" : "BOUNCE_RES", name: dir === "CALL" ? CUSTOM_LABELS.BOUNCE_SUP : CUSTOM_LABELS.BOUNCE_RES, direction: dir, confidence: 58 + Math.min(nearLevel.touches, 3) * 4, notes: ["confirmed level bounce"] });
-  }
-
-  if (candidates.length === 0) return { ...none, atLevel, vPattern };
-
-  let best = candidates[0];
-  for (const c of candidates) if (c.confidence > best.confidence) best = c;
-
-  // Scale confidence by the rule's learned win rate and read blacklist status
-  const mem = brain.customPatterns.find((m) => m.key === best.key);
-  let confidence = best.confidence;
-  let blacklisted = false;
-  if (mem) {
-    const decided = mem.wins + mem.losses;
-    if (decided > 0) confidence *= 0.6 + (mem.wins / decided) * 0.6;
-    blacklisted = mem.blacklisted;
-  }
-  confidence = Math.max(0, Math.min(95, Math.round(confidence)));
-
-  return { detected: true, name: best.name, key: best.key, direction: best.direction, confidence, atLevel, vPattern, blacklisted, notes: best.notes };
-}
-
-// ============================================
 // MAIN COMPONENT
 // ============================================
 
 export default function OTCMarketDashboard() {
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [active, setActive] = useState(false);
-
+  const [scanning, setScanning] = useState(false);
   const [signal, setSignal] = useState<Signal>("WAIT");
   const [status, setStatus] = useState("TRADER_YODHA_X_AI OTC Engine Ready. Connect Quotex / ExpertOption OTC screen.");
   const [ocrText, setOcrText] = useState("Searching...");
   const [round, setRound] = useState(false);
+  const [countdown, setCountdown] = useState(60);
   const [reversed, setReversed] = useState(false);
-
-  // 2-minute processing window telemetry
-  const [analysisProgress, setAnalysisProgress] = useState(0);
-  const [windowInfo, setWindowInfo] = useState<{ remaining: number; consensusDir: Signal; consensusStrength: number; votes: { call: number; put: number; wait: number } }>({
-    remaining: CANDLE_PERIOD_MS / 1000, consensusDir: "WAIT", consensusStrength: 0, votes: { call: 0, put: 0, wait: 0 },
-  });
-  const [customPatternList, setCustomPatternList] = useState<CustomPatternMemory[]>([]);
-
+  const [scanCount, setScanCount] = useState(0);
   const [snrLevels, setSnrLevels] = useState<SNRLevel[]>([]);
   const [imageUploading, setImageUploading] = useState(false);
   const [imageMetrics, setImageMetrics] = useState<ImageMetrics | null>(null);
@@ -1193,11 +849,9 @@ export default function OTCMarketDashboard() {
     candles: Candle[]; price: number; confidence: number; sequence: string[];
     indicators: Indicators; structure: Structure | null; patterns: PatternFlags;
     reversed: boolean; reasons: string[];
-    scoreBreakdown: ScoreContribution[];
-    callTotal: number; putTotal: number;
   } | null>(null);
   const [stats, setStats] = useState({
-    candles: 0, memories: 0, trades: 0, zigzag: 0, structure: 0, winRate: 0, autoPatterns: 0, extractedRules: 0, synth: 0,
+    candles: 0, memories: 0, trades: 0, zigzag: 0, structure: 0, winRate: 0, autoPatterns: 0, extractedRules: 0,
   });
   const [roi, setRoi] = useState({ x: 100, y: 50, width: 500, height: 350 });
   const [locked, setLocked] = useState(false);
@@ -1217,22 +871,18 @@ export default function OTCMarketDashboard() {
   const candles = useRef<Candle[]>([]);
   const prices = useRef<number[]>([]);
   const lastSignature = useRef("");
+  const lastLearnedCandleId = useRef(0);
+  const lastAutoScanAt = useRef(0);
+  const pending = useRef<Signal | null>(null);
   const zigzagRef = useRef<ZigZagPoint[]>([]);
   const snrLevelsRef = useRef<SNRLevel[]>([]);
-  // 1-minute candle cycle bookkeeping
-  const windowStart = useRef(0);
-  const windowVotes = useRef({ call: 0, put: 0, wait: 0 });
-  const awaitingOutcome = useRef(false);
-  // Wall-clock minute index of the last candle we fired a signal for (one signal per candle)
-  const lastSignaledMinute = useRef(-1);
-  // Rolling 1:46 observation window of per-tick votes
-  const voteLog = useRef<Array<{ t: number; dir: Signal }>>([]);
-
+  const lastSignalMinute = useRef(-1);
+  const deepScanActive = useRef(false);
+  const scanIterations = useRef(0);
   const imageCanvasRef = useRef<HTMLCanvasElement>(null);
   const lastMatchedRule = useRef<ExtractedRule | null>(null);
-  const participatingRules = useRef<ParticipatingRule[]>([]);
   const brain = useRef<Brain>({
-    memories: [], trades: [], zigzag: [], structure: [], autoPatterns: [], extractedRules: [...SEED_RULES], customPatterns: [], chartPatterns: [], winRate: 0,
+    memories: [], trades: [], zigzag: [], structure: [], autoPatterns: [], extractedRules: [...SEED_RULES], winRate: 0,
   });
 
   const updateStats = useCallback(() => {
@@ -1245,7 +895,6 @@ export default function OTCMarketDashboard() {
       winRate: brain.current.winRate,
       autoPatterns: brain.current.autoPatterns.length,
       extractedRules: brain.current.extractedRules.length,
-      synth: brain.current.chartPatterns.length,
     });
   }, []);
 
@@ -1277,12 +926,8 @@ export default function OTCMarketDashboard() {
           structure: request.result.structure ?? [],
           autoPatterns: request.result.autoPatterns ?? [],
           extractedRules: request.result.extractedRules ?? [...SEED_RULES],
-          customPatterns: request.result.customPatterns ?? [],
-          chartPatterns: request.result.chartPatterns ?? [],
         };
         updateStats();
-        setExtractedRulesList(brain.current.extractedRules);
-        setCustomPatternList([...brain.current.customPatterns]);
         setStatus(`TRADER_YODHA_X_AI memory loaded: ${brain.current.trades.length} trades, ${brain.current.autoPatterns.length} auto-patterns.`);
       };
     }).catch((error) => console.error("[TRADER_YODHA_X_AI] IndexedDB load failed", error));
@@ -1308,79 +953,11 @@ export default function OTCMarketDashboard() {
     };
   }, [roi]);
 
-  const handlePatternImage = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-    if (!file) return;
-    if (!file.type.startsWith("image/")) {
-      setStatus("Pattern intake needs a chart screenshot or exported image page.");
-      return;
-    }
-
-    setImageUploading(true);
-    setStatus(`Reading ${file.name} and measuring candle bodies, wicks, color flow, and level behavior...`);
-    const objectUrl = URL.createObjectURL(file);
-    try {
-      const image = new Image();
-      image.decoding = "async";
-      image.src = objectUrl;
-      await new Promise<void>((resolve, reject) => {
-        image.onload = () => resolve();
-        image.onerror = () => reject(new Error("The pattern image could not be read."));
-      });
-
-      const canvas = imageCanvasRef.current;
-      if (!canvas) throw new Error("Pattern intake canvas is unavailable.");
-      const scale = Math.min(1, 1600 / Math.max(image.naturalWidth, image.naturalHeight));
-      canvas.width = Math.max(1, Math.floor(image.naturalWidth * scale));
-      canvas.height = Math.max(1, Math.floor(image.naturalHeight * scale));
-      const context = canvas.getContext("2d", { willReadFrequently: true });
-      if (!context) throw new Error("Pattern image pixels could not be read.");
-      context.drawImage(image, 0, 0, canvas.width, canvas.height);
-      const metrics = extractImageMetrics(context.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
-      setImageMetrics(metrics);
-
-      if (metrics.candleCount < 3) {
-        setStatus("The image did not contain at least three readable green/red candles. Try a tighter chart crop.");
-        return;
-      }
-
-      const extractedRule: ExtractedRule = {
-        id: `image-${Date.now()}`,
-        name: `Imported chart: ${metrics.colorFlow}`,
-        bodyPct: Math.round(metrics.avgBodyPct),
-        upperWickPct: Math.round(metrics.avgUpperWickPct),
-        lowerWickPct: Math.round(metrics.avgLowerWickPct),
-        colorFlow: metrics.colorFlow,
-        levelBehavior: metrics.levelBehavior as ExtractedRule["levelBehavior"],
-        direction: metrics.colorFlow.endsWith("GREEN") ? "CALL" : "PUT",
-        trustWeight: 80,
-        occurrences: 0,
-        wins: 0,
-        losses: 0,
-        source: "IMAGE",
-        createdAt: Date.now(),
-      };
-
-      brain.current.extractedRules = [
-        ...brain.current.extractedRules.filter((rule) => rule.id !== extractedRule.id),
-        extractedRule,
-      ].slice(-40);
-      setExtractedRulesList([...brain.current.extractedRules]);
-      await saveBrain();
-      setStatus(`Pattern imported: ${metrics.colorFlow} | body ${metrics.avgBodyPct.toFixed(0)}% | upper wick ${metrics.avgUpperWickPct.toFixed(0)}% | lower wick ${metrics.avgLowerWickPct.toFixed(0)}% | ${metrics.levelBehavior}.`);
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Pattern image intake failed.");
-    } finally {
-      URL.revokeObjectURL(objectUrl);
-      setImageUploading(false);
-    }
-  };
-
-  // Pattern learning — updates memory AND auto pattern matrix
-  const learn = useCallback(() => {
-    if (candles.current.length <= 5) return;
-    const group = candles.current.slice(-6);
+  // Learn only from candles that have left the live edge; prevents repeated
+  // updates of one still-forming candle from being counted as many samples.
+  const learn = useCallback((closedCandles: Candle[]) => {
+    if (closedCandles.length <= 5) return;
+    const group = closedCandles.slice(-6);
     const previous = group.slice(0, 5);
     const next = group[5];
     const key = previous.map(token).join(">");
@@ -1393,14 +970,8 @@ export default function OTCMarketDashboard() {
     if (next.color === "GREEN") memory.green++;
     else if (next.color === "RED") memory.red++;
     else memory.neutral++;
-    memory.confidence = (Math.max(memory.green, memory.red) / (memory.green + memory.red + memory.neutral)) * 100;
-
-    // Auto pattern generator — learns micro-sequences of 2-4 candles
-    autoLearn(candles.current, brain.current);
-
-    // Full-chart vision — the AI observes the whole visible chart and creates its
-    // own self-taught candle-sequence patterns from what it sees.
-    observeChart(candles.current, brain.current);
+    memory.confidence = (Math.max(memory.green, memory.red) / Math.max(1, memory.green + memory.red + memory.neutral)) * 100;
+    autoLearn(closedCandles, brain.current);
   }, []);
 
   const readPrice = useCallback(async (context: CanvasRenderingContext2D): Promise<number | null> => {
@@ -1437,35 +1008,20 @@ export default function OTCMarketDashboard() {
     context.save();
     context.translate(box.x, box.y);
 
-    // Draw auto-detected S/R levels (behind candles)
+    // Draw horizontal S/R lines first (behind candles)
     snr.forEach((level) => {
-      const isRes = level.type === "RESISTANCE";
-      const color = isRes ? (level.isMajor ? "#f87171" : "#fb923c") : (level.isMajor ? "#4ade80" : "#86efac");
-      const lineW = level.isMajor ? 2.5 : 1.2;
-      const dashPattern = level.isRound ? [3, 3] : level.isMajor ? [10, 4] : [5, 5];
-
-      context.strokeStyle = color;
-      context.lineWidth = lineW;
-      context.setLineDash(dashPattern);
+      context.strokeStyle = level.type === "RESISTANCE" ? "#f87171" : "#4ade80";
+      context.lineWidth = 1.5;
+      context.setLineDash([6, 4]);
       context.beginPath();
       context.moveTo(0, level.y);
       context.lineTo(box.width, level.y);
       context.stroke();
       context.setLineDash([]);
-
-      // Label with touch count, strength bar, and break/bounce indicator
-      context.fillStyle = color;
-      context.font = level.isMajor ? "bold 10px monospace" : "bold 8px monospace";
-      const behaviorTag = level.behavior === "BREAK" ? " [BREAK]" : level.behavior === "BOUNCE" ? " [BOUNCE]" : "";
-      const tag = level.isRound
-        ? `${isRes ? "R" : "S"} ${level.price?.toFixed(5) ?? "?"} (${level.touches}x)${behaviorTag}`
-        : `${isRes ? "R" : "S"} (${level.touches}x)${behaviorTag}`;
+      context.fillStyle = level.type === "RESISTANCE" ? "#f87171" : "#4ade80";
+      context.font = "bold 9px monospace";
+      const tag = level.price ? `${level.type === "RESISTANCE" ? "R" : "S"} ${level.price.toFixed(5)} (${level.touches}x)` : `${level.label}`;
       context.fillText(tag, 4, level.y - 3);
-
-      // Strength indicator bar (right side)
-      const barWidth = Math.max(8, (level.strength / 100) * 40);
-      context.fillStyle = level.isMajor ? color : `${color}80`;
-      context.fillRect(box.width - barWidth - 2, level.y - 2, barWidth, 3);
     });
 
     // Draw candle outlines and IDs
@@ -1480,6 +1036,40 @@ export default function OTCMarketDashboard() {
       context.stroke();
       context.font = "bold 10px monospace";
       context.fillText(String(candle.id), candle.x, Math.max(10, candle.top - 3));
+    });
+
+    // Draw ZigZag lines
+    if (zigzag.length >= 2) {
+      context.strokeStyle = "#fbbf24";
+      context.lineWidth = 2;
+      context.setLineDash([]);
+      context.beginPath();
+      let started = false;
+      zigzag.forEach((point) => {
+        const candle = found.find((c) => c.id === point.candleId);
+        if (!candle) return;
+        const x = candle.x + candle.width / 2;
+        if (!started) { context.moveTo(x, point.y); started = true; }
+        else context.lineTo(x, point.y);
+      });
+      context.stroke();
+      zigzag.forEach((point) => {
+        const candle = found.find((c) => c.id === point.candleId);
+        if (!candle) return;
+        context.fillStyle = point.type === "HIGH" ? "#34d399" : "#fb7185";
+        context.beginPath();
+        context.arc(candle.x + candle.width / 2, point.y, 3, 0, Math.PI * 2);
+        context.fill();
+      });
+    }
+
+    // Draw HH/HL/LH/LL labels
+    zigzag.slice(-8).forEach((point) => {
+      const candle = found.find((c) => c.id === point.candleId);
+      if (!candle) return;
+      context.fillStyle = point.label === "HH" || point.label === "HL" ? "#34d399" : "#fb7185";
+      context.font = "bold 11px monospace";
+      context.fillText(point.label, candle.x, point.type === "HIGH" ? point.y - 8 : point.y + 16);
     });
 
     context.restore();
@@ -1517,9 +1107,11 @@ export default function OTCMarketDashboard() {
       const latest = candles.current.at(-1);
       if (latest) {
         const signature = `${latest.color}|${latest.x}|${latest.top}|${latest.bottom}`;
-        if (signature !== lastSignature.current) {
-          lastSignature.current = signature;
-          learn();
+        lastSignature.current = signature;
+        // A new right-edge candle means the previous right-edge candle is closed.
+        if (latest.id !== lastLearnedCandleId.current && candles.current.length >= 7) {
+          lastLearnedCandleId.current = latest.id;
+          learn(candles.current.slice(0, -1));
           void saveBrain();
           updateStats();
         }
@@ -1544,31 +1136,19 @@ export default function OTCMarketDashboard() {
     } finally { busy.current = false; }
   }, [learn, paint, readPrice, saveBrain, scaledRoi, updateStats]);
 
-  const resetWindow = useCallback(() => {
-    windowStart.current = Date.now();
-    windowVotes.current = { call: 0, put: 0, wait: 0 };
-    awaitingOutcome.current = false;
-    voteLog.current = [];
-    // Start from the current candle so the first signal only fires when the NEXT
-    // 1-minute candle opens — giving the AI a full candle to observe first.
-    lastSignaledMinute.current = Math.floor(Date.now() / CANDLE_PERIOD_MS);
-    setAnalysisProgress(0);
-    setSignal("WAIT");
-  }, []);
-
   const connect = async () => {
     try {
       const next = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
       setStream(next); setActive(true);
-      resetWindow();
-      setStatus("TRADER_YODHA_X_AI connected. Running a full 2-minute analysis before the first signal.");
+      setStatus("TRADER_YODHA_X_AI connected to OTC chart. Reading live candles.");
       next.getVideoTracks()[0]?.addEventListener("ended", () => { setActive(false); setStream(null); });
     } catch { setStatus("Screen capture was cancelled. No market data was fabricated."); }
   };
 
   const disconnect = () => {
     stream?.getTracks().forEach((track) => track.stop());
-    setStream(null); setActive(false); resetWindow();
+    setStream(null); setActive(false); setSignal("WAIT"); pending.current = null;
+    deepScanActive.current = false;
   };
 
   useEffect(() => {
@@ -1578,18 +1158,10 @@ export default function OTCMarketDashboard() {
   }, [active, analyzeFrame]);
 
   // ============================================
-  // UNIFIED COMBINED DECISION ENGINE
-  // All pattern logics, indicators, and rule engines run simultaneously.
-  // Each contributes a weighted score to CALL or PUT. Signal fires only when
-  // the dominant side's confidence crosses SIGNAL_THRESHOLD.
+  // FINALIZE ANALYSIS — compute signal from all collected data
   // ============================================
 
   const finalizeAnalysis = useCallback(() => {
-    // Engine pauses while a fired signal is awaiting its WIN/LOSS outcome so the
-    // frozen analysis stays valid for adaptive learning and a fresh 2-minute
-    // window only starts once the trade is resolved.
-    if (awaitingOutcome.current) return;
-
     const recent = candles.current.slice(-5);
     const allCandles = candles.current;
     const price = prices.current.at(-1);
@@ -1597,6 +1169,8 @@ export default function OTCMarketDashboard() {
     if (recent.length < 3 || !price) {
       setSignal("WAIT");
       setStatus("Waiting for at least 3 detected candles and a readable live OTC price.");
+      deepScanActive.current = false;
+      setScanning(false);
       return;
     }
 
@@ -1605,9 +1179,7 @@ export default function OTCMarketDashboard() {
     const zigzagPoints = zigzagRef.current;
     const memory = recent.length === 5 ? brain.current.memories.find((item) => item.key === recent.map(token).join(">")) ?? null : null;
     const structure = zigzagPoints.at(-1)?.label ?? null;
-    const snr = snrLevelsRef.current;
 
-    // Run ALL detectors simultaneously
     const patterns: PatternFlags = {
       sequential7: detectSequential7(allCandles, brain.current),
       breakdown: detectBreakdown(allCandles, zigzagPoints),
@@ -1616,379 +1188,186 @@ export default function OTCMarketDashboard() {
       trap: detectTraps(allCandles, zigzagPoints),
       autoPrediction: getAutoPrediction(allCandles, brain.current),
       extractedRule: detectExtractedRules(allCandles, zigzagPoints, brain.current.extractedRules),
-      customPattern: detectCustomPatterns(allCandles, zigzagPoints, snr, brain.current),
-      synthetic: getSyntheticPrediction(allCandles, brain.current),
     };
-    const custom = patterns.customPattern;
 
-    // Reset participating rules for this analysis cycle
-    participatingRules.current = [];
-    const breakdown: ScoreContribution[] = [];
-    let call = 0;
-    let put = 0;
+    let call = 0; let put = 0;
+    const reasons: string[] = [latest.shape];
 
-    // --- 1. Auto SNR Levels — break/bounce confirmation ---
-    for (const level of snr) {
-      const proximity = Math.abs(level.type === "SUPPORT" ? level.y - latest.bottom : level.y - latest.top);
-      if (proximity > CONFLUENCE_PROXIMITY_PX * 2) continue;
-
-      // Bounce at support → CALL signal; Bounce at resistance → PUT signal
-      if (level.behavior === "BOUNCE") {
-        const w = level.isMajor ? 5 : 3;
-        const touchBonus = Math.min(level.touches - 1, 2);
-        const totalW = w + touchBonus;
-        if (level.type === "SUPPORT") {
-          call += totalW;
-          breakdown.push({ logic: level.isMajor ? "Major Support Bounce" : "Support Bounce", direction: "CALL", weight: totalW, detail: `${level.isRound ? level.price?.toFixed(5) : `y:${level.y}`} (${level.touches}x)` });
-        } else {
-          put += totalW;
-          breakdown.push({ logic: level.isMajor ? "Major Resistance Bounce" : "Resistance Bounce", direction: "PUT", weight: totalW, detail: `${level.isRound ? level.price?.toFixed(5) : `y:${level.y}`} (${level.touches}x)` });
-        }
-      }
-      // Break of resistance → CALL (continuation); Break of support → PUT (continuation)
-      else if (level.behavior === "BREAK") {
-        const w = level.isMajor ? 4 : 2;
-        if (level.type === "RESISTANCE") {
-          call += w;
-          breakdown.push({ logic: level.isMajor ? "Major Resistance Break" : "Resistance Break", direction: "CALL", weight: w, detail: `${level.isRound ? level.price?.toFixed(5) : `y:${level.y}`} (${level.touches}x)` });
-        } else {
-          put += w;
-          breakdown.push({ logic: level.isMajor ? "Major Support Break" : "Support Break", direction: "PUT", weight: w, detail: `${level.isRound ? level.price?.toFixed(5) : `y:${level.y}`} (${level.touches}x)` });
-        }
-      }
-      // Near a level but no confirmed break/bounce — proximity confluence (lighter weight)
-      else if (proximity < CONFLUENCE_PROXIMITY_PX) {
-        const w = level.isMajor ? 2 : 1;
-        if (level.type === "SUPPORT") {
-          call += w;
-          breakdown.push({ logic: level.isMajor ? "Major Support Proximity" : "Support Proximity", direction: "CALL", weight: w, detail: `${level.isRound ? level.price?.toFixed(5) : `y:${level.y}`} (${level.touches}x)` });
-        } else {
-          put += w;
-          breakdown.push({ logic: level.isMajor ? "Major Resistance Proximity" : "Resistance Proximity", direction: "PUT", weight: w, detail: `${level.isRound ? level.price?.toFixed(5) : `y:${level.y}`} (${level.touches}x)` });
-        }
-      }
-    }
-
-    // --- 2. Latest candle wick rejection ---
-    if (latest.lowerRatio > WICK_REJECTION_RATIO) {
-      const w = 2;
-      call += w;
-      breakdown.push({ logic: "Lower Wick Rejection", direction: "CALL", weight: w, detail: `ratio ${latest.lowerRatio.toFixed(1)}` });
-    }
-    if (latest.upperRatio > WICK_REJECTION_RATIO) {
-      const w = 2;
-      put += w;
-      breakdown.push({ logic: "Upper Wick Rejection", direction: "PUT", weight: w, detail: `ratio ${latest.upperRatio.toFixed(1)}` });
-    }
-
-    // --- 3. RSI14 ---
+    if (latest.lowerRatio > WICK_REJECTION_RATIO) { call += 2; reasons.push("lower-wick rejection"); }
+    if (latest.upperRatio > WICK_REJECTION_RATIO) { put += 2; reasons.push("upper-wick rejection"); }
     if (technical.rsi14 != null) {
-      if (technical.rsi14 < 35) {
-        const w = 2;
-        call += w;
-        breakdown.push({ logic: "RSI14 Oversold", direction: "CALL", weight: w, detail: technical.rsi14.toFixed(1) });
-      }
-      if (technical.rsi14 > 65) {
-        const w = 2;
-        put += w;
-        breakdown.push({ logic: "RSI14 Overbought", direction: "PUT", weight: w, detail: technical.rsi14.toFixed(1) });
-      }
+      if (technical.rsi14 < 35) { call += 2; reasons.push(`RSI14 oversold ${technical.rsi14.toFixed(1)}`); }
+      if (technical.rsi14 > 65) { put += 2; reasons.push(`RSI14 overbought ${technical.rsi14.toFixed(1)}`); }
     }
+    if (structure === "HH" || structure === "HL") { call++; reasons.push(`structure ${structure}`); }
+    if (structure === "LH" || structure === "LL") { put++; reasons.push(`structure ${structure}`); }
 
-    // --- 4. Market Structure (HH/HL/LH/LL) ---
-    if (structure === "HH" || structure === "HL") {
-      const w = 1;
-      call += w;
-      breakdown.push({ logic: "Market Structure", direction: "CALL", weight: w, detail: structure });
-    }
-    if (structure === "LH" || structure === "LL") {
-      const w = 1;
-      put += w;
-      breakdown.push({ logic: "Market Structure", direction: "PUT", weight: w, detail: structure });
-    }
-
-    // --- 5. 7-Candle Sequential Pattern ---
     if (patterns.sequential7.detected && patterns.sequential7.prediction !== "WAIT") {
-      const w = 3;
-      if (patterns.sequential7.prediction === "CALL") { call += w; breakdown.push({ logic: "7-Candle Sequential", direction: "CALL", weight: w, detail: `${patterns.sequential7.confidence.toFixed(0)}%` }); }
-      else { put += w; breakdown.push({ logic: "7-Candle Sequential", direction: "PUT", weight: w, detail: `${patterns.sequential7.confidence.toFixed(0)}%` }); }
+      if (patterns.sequential7.prediction === "CALL") { call += 3; reasons.push(`7-candle sequential CALL (${patterns.sequential7.confidence.toFixed(0)}%)`); }
+      else { put += 3; reasons.push(`7-candle sequential PUT (${patterns.sequential7.confidence.toFixed(0)}%)`); }
     }
-
-    // --- 6. 2-Red Breakdown ---
-    if (patterns.breakdown.detected) {
-      const w = 3;
-      put += w;
-      breakdown.push({ logic: "2-Red Breakdown", direction: "PUT", weight: w, detail: patterns.breakdown.level });
-    }
-
-    // --- 7. 3-Wick Rejection ---
+    if (patterns.breakdown.detected) { put += 3; reasons.push(`2-red breakdown: ${patterns.breakdown.level}`); }
     if (patterns.wickRejection.detected) {
-      const w = 3;
-      if (patterns.wickRejection.direction === "CALL") { call += w; breakdown.push({ logic: "3-Wick Rejection", direction: "CALL", weight: w, detail: `${patterns.wickRejection.count}x lower` }); }
-      else { put += w; breakdown.push({ logic: "3-Wick Rejection", direction: "PUT", weight: w, detail: `${patterns.wickRejection.count}x upper` }); }
+      if (patterns.wickRejection.direction === "CALL") { call += 3; reasons.push("3-candle lower wick rejection"); }
+      else { put += 3; reasons.push("3-candle upper wick rejection"); }
     }
-
-    // --- 8. Confluence ---
     if (patterns.confluence.score >= 2) {
       const nearLow = zigzagPoints.some((p) => p.type === "LOW" && Math.abs(p.y - latest.bottom) < CONFLUENCE_PROXIMITY_PX);
       const nearHigh = zigzagPoints.some((p) => p.type === "HIGH" && Math.abs(p.y - latest.top) < CONFLUENCE_PROXIMITY_PX);
-      const w = patterns.confluence.score;
-      if (nearLow) { call += w; breakdown.push({ logic: "Confluence", direction: "CALL", weight: w, detail: patterns.confluence.points.join(" + ") }); }
-      else if (nearHigh) { put += w; breakdown.push({ logic: "Confluence", direction: "PUT", weight: w, detail: patterns.confluence.points.join(" + ") }); }
+      if (nearLow) { call += patterns.confluence.score; reasons.push(`confluence (${patterns.confluence.points.join(" + ")})`); }
+      else if (nearHigh) { put += patterns.confluence.score; reasons.push(`confluence (${patterns.confluence.points.join(" + ")})`); }
     }
-
-    // --- 9. Trap Detection ---
     if (patterns.trap.detected) {
-      const w = 4;
-      if (patterns.trap.direction === "CALL") { call += w; breakdown.push({ logic: "Trap Detection", direction: "CALL", weight: w, detail: patterns.trap.type }); }
-      else { put += w; breakdown.push({ logic: "Trap Detection", direction: "PUT", weight: w, detail: patterns.trap.type }); }
+      if (patterns.trap.direction === "CALL") { call += 7; reasons.push(`HIGH-PRIORITY TRAP (${patterns.trap.score}/100): ${patterns.trap.type} → CALL`); }
+      else { put += 7; reasons.push(`HIGH-PRIORITY TRAP (${patterns.trap.score}/100): ${patterns.trap.type} → PUT`); }
+      reasons.push(...patterns.trap.confirmations.map((item) => `Trap check: ${item}`));
     }
-
-    // --- 10. Micro-Sequence Auto Pattern Learner ---
     if (patterns.autoPrediction.prediction !== "WAIT") {
-      const w = 2;
-      if (patterns.autoPrediction.prediction === "CALL") {
-        call += w;
-        breakdown.push({ logic: "Micro-Sequence", direction: "CALL", weight: w, detail: `${patterns.autoPrediction.matched} ${patterns.autoPrediction.confidence.toFixed(0)}%` });
-      } else {
-        put += w;
-        breakdown.push({ logic: "Micro-Sequence", direction: "PUT", weight: w, detail: `${patterns.autoPrediction.matched} ${patterns.autoPrediction.confidence.toFixed(0)}%` });
-      }
-      // Track participating auto patterns for outcome learning
-      for (let len = AUTO_PATTERN_MIN_LENGTH; len <= AUTO_PATTERN_MAX_LENGTH; len++) {
-        if (allCandles.length < len) continue;
-        const autoKey = allCandles.slice(-len).map(microToken).join(">");
-        participatingRules.current.push({ type: "AUTO_PATTERN", id: autoKey, direction: patterns.autoPrediction.prediction as "CALL" | "PUT" });
-      }
+      if (patterns.autoPrediction.prediction === "CALL") { call += 2; reasons.push(`auto-pattern ${patterns.autoPrediction.matched} CALL (${patterns.autoPrediction.confidence.toFixed(0)}%)`); }
+      else { put += 2; reasons.push(`auto-pattern ${patterns.autoPrediction.matched} PUT (${patterns.autoPrediction.confidence.toFixed(0)}%)`); }
     }
-
-    // --- 11. Image Extracted Rules (trust-weighted) ---
     if (patterns.extractedRule.detected) {
       const matchedRule = brain.current.extractedRules.find((r) => r.name === patterns.extractedRule.rule);
-      if (matchedRule) {
-        lastMatchedRule.current = matchedRule;
-        // Weight scales with the rule's dynamic trust weight (40-95)
-        const w = Math.round((patterns.extractedRule.confidence / 100) * (matchedRule.trustWeight / 100) * 5);
-        if (patterns.extractedRule.direction === "CALL") { call += w; breakdown.push({ logic: "Image Rule", direction: "CALL", weight: w, detail: `${matchedRule.name} (${matchedRule.trustWeight}% trust)` }); }
-        else { put += w; breakdown.push({ logic: "Image Rule", direction: "PUT", weight: w, detail: `${matchedRule.name} (${matchedRule.trustWeight}% trust)` }); }
-        participatingRules.current.push({ type: "EXTRACTED_RULE", id: matchedRule.id, direction: patterns.extractedRule.direction });
-      }
+      if (matchedRule) lastMatchedRule.current = matchedRule;
+      if (patterns.extractedRule.direction === "CALL") { call += 3; reasons.push(`IMG-RULE: ${patterns.extractedRule.rule} → CALL (${patterns.extractedRule.confidence.toFixed(0)}%)`); }
+      else { put += 3; reasons.push(`IMG-RULE: ${patterns.extractedRule.rule} → PUT (${patterns.extractedRule.confidence.toFixed(0)}%)`); }
     }
-
-    // --- 12. Human-Brain Memory Pattern ---
     if (memory) {
-      if (memory.green > memory.red) {
-        const w = 1;
-        call += w;
-        breakdown.push({ logic: "Memory Pattern", direction: "CALL", weight: w, detail: `${memory.confidence.toFixed(1)}% (${memory.occurrences}x)` });
-      }
-      if (memory.red > memory.green) {
-        const w = 1;
-        put += w;
-        breakdown.push({ logic: "Memory Pattern", direction: "PUT", weight: w, detail: `${memory.confidence.toFixed(1)}% (${memory.occurrences}x)` });
-      }
-      participatingRules.current.push({ type: "MEMORY", id: memory.key, direction: memory.green > memory.red ? "CALL" : "PUT" });
+      if (memory.green > memory.red) { call++; reasons.push(`memory ${memory.confidence.toFixed(1)}%`); }
+      if (memory.red > memory.green) { put++; reasons.push(`memory ${memory.confidence.toFixed(1)}%`); }
     }
 
-    // --- 13. Custom Pattern Engine (image-derived master rules) ---
-    // Skipped entirely when the setup is blacklisted or a V-pattern is present.
-    if (custom.detected && !custom.blacklisted && !custom.vPattern && custom.atLevel) {
-      const w = 5 + Math.round(custom.confidence / 25);
-      if (custom.direction === "CALL") { call += w; breakdown.push({ logic: "Custom Pattern", direction: "CALL", weight: w, detail: `${custom.name} ${custom.confidence}%` }); }
-      else { put += w; breakdown.push({ logic: "Custom Pattern", direction: "PUT", weight: w, detail: `${custom.name} ${custom.confidence}%` }); }
-      participatingRules.current.push({ type: "CUSTOM_PATTERN", id: custom.key, direction: custom.direction });
-    }
-
-    // --- 14. Self-Taught Chart Vision (full-chart auto patterns) ---
-    if (patterns.synthetic.prediction !== "WAIT") {
-      const w = 2 + Math.round(patterns.synthetic.confidence / 40);
-      if (patterns.synthetic.prediction === "CALL") {
-        call += w;
-        breakdown.push({ logic: "Self-Taught Vision", direction: "CALL", weight: w, detail: `${patterns.synthetic.matched} ${patterns.synthetic.confidence.toFixed(0)}%` });
-      } else {
-        put += w;
-        breakdown.push({ logic: "Self-Taught Vision", direction: "PUT", weight: w, detail: `${patterns.synthetic.matched} ${patterns.synthetic.confidence.toFixed(0)}%` });
-      }
-      for (const key of getSyntheticParticipants(allCandles)) {
-        participatingRules.current.push({ type: "SYNTH_PATTERN", id: key, direction: patterns.synthetic.prediction as "CALL" | "PUT" });
-      }
-    }
-
-    // --- Combined Decision ---
     const total = call + put;
-    const dominantScore = Math.max(call, put);
-    const combinedConfidence = total > 0 ? (dominantScore / total) * 100 : 0;
-    const weightedDir: Signal = call > put ? "CALL" : put > call ? "PUT" : "WAIT";
-
-    // MASTER ALIGNMENT GATE — a signal candidate exists ONLY when every core
-    // condition agrees at once: a confirmed custom pattern sitting on a real
-    // H-line, no V-pattern, not blacklisted, the weighted engine pointing the
-    // same way, and the combined confidence clearing the threshold.
-    const coreAligned =
-      custom.detected &&
-      custom.atLevel &&
-      !custom.vPattern &&
-      !custom.blacklisted &&
-      weightedDir === custom.direction &&
-      total >= MIN_TOTAL_EVIDENCE &&
-      combinedConfidence >= SIGNAL_THRESHOLD;
-
-    let candidate: Signal = coreAligned ? custom.direction : "WAIT";
+    let nextSignal: Signal = total < 3 || Math.abs(call - put) < 0.5 ? "WAIT" : call > put ? "CALL" : "PUT";
+    // A confirmed trap is the primary setup. If strong evidence points the other
+    // way, stand aside rather than forcing a counter-trap trade.
+    if (patterns.trap.detected && patterns.trap.score >= 75) {
+      const trapSide = patterns.trap.direction;
+      const opposingScore = trapSide === "CALL" ? put : call;
+      const alignedScore = trapSide === "CALL" ? call : put;
+      nextSignal = opposingScore > alignedScore + 3 ? "WAIT" : trapSide;
+    }
+    const confidence = total ? (Math.max(call, put) / total) * 100 : 0;
     let signalReversed = false;
 
-    // REVERSE TRADING LOGIC — flips the candidate when the matched memory has a loss streak
-    if (memory && (memory.lossStreak >= REVERSE_LOSS_STREAK || memory.reverse) && candidate !== "WAIT") {
-      candidate = candidate === "CALL" ? "PUT" : "CALL";
+    // Generic loss-streak reversal must never flip a confirmed trap setup.
+    if (!patterns.trap.detected && memory && (memory.lossStreak >= REVERSE_LOSS_STREAK || memory.reverse) && nextSignal !== "WAIT") {
+      nextSignal = nextSignal === "CALL" ? "PUT" : "CALL";
       signalReversed = true;
-      breakdown.push({ logic: "REVERSE LOGIC", direction: candidate as "CALL" | "PUT", weight: 0, detail: `Loss streak ${memory.lossStreak} — signal flipped` });
+      reasons.push("** REVERSE LOGIC ACTIVATED ** (pattern loss streak detected — signal flipped)");
     }
 
-    // Sort breakdown by weight descending for UI display
-    breakdown.sort((a, b) => b.weight - a.weight);
-
-    setAnalysis({ candles: recent, price, confidence: combinedConfidence, sequence: recent.map(token), indicators: technical, structure, patterns, reversed: signalReversed, reasons: breakdown.map((b) => `${b.logic} ${b.direction === "CALL" ? "+" : "-"}${b.weight}`), scoreBreakdown: breakdown, callTotal: call, putTotal: put });
+    setAnalysis({ candles: recent, price, confidence, sequence: recent.map(token), indicators: technical, structure, patterns, reversed: signalReversed, reasons });
     setReversed(signalReversed);
+    pending.current = nextSignal === "WAIT" ? null : nextSignal;
 
-    // ---- 1-MINUTE CANDLE CYCLE ----
-    // The engine analyzes every forming candle and keeps a rolling 1:46 window of
-    // per-tick votes. A fresh signal is released the moment a NEW 1-minute candle
-    // opens (wall-clock :00s), then it automatically repeats for the next candle.
-    const now = Date.now();
+    const trapText = patterns.trap.detected ? ` | TRAP: ${patterns.trap.type}` : "";
+    const reverseText = signalReversed ? " | REVERSED" : "";
+    const autoText = patterns.autoPrediction.prediction !== "WAIT" ? ` | AUTO: ${patterns.autoPrediction.prediction}` : "";
+    const ruleText = patterns.extractedRule.detected ? ` | IMG-RULE: ${patterns.extractedRule.rule}` : "";
+    setStatus(`OTC trap analysis complete: ${nextSignal} | ${confidence.toFixed(1)}% evidence score | price ${price.toFixed(5)}${patterns.trap.detected ? ` | TRAP ${patterns.trap.score}/100` : ""}${trapText}${autoText}${ruleText}${reverseText}`);
 
-    // Record this tick's vote and prune anything older than the 1:46 hold window.
-    voteLog.current.push({ t: now, dir: candidate });
-    const cutoff = now - ANALYSIS_HOLD_MS;
-    voteLog.current = voteLog.current.filter((v) => v.t >= cutoff);
-
-    const votes = { call: 0, put: 0, wait: 0 };
-    for (const v of voteLog.current) {
-      if (v.dir === "CALL") votes.call++;
-      else if (v.dir === "PUT") votes.put++;
-      else votes.wait++;
-    }
-    const decidedVotes = votes.call + votes.put;
-    const consensusDir: Signal = votes.call > votes.put ? "CALL" : votes.put > votes.call ? "PUT" : "WAIT";
-    const consensusStrength = decidedVotes > 0 ? (Math.max(votes.call, votes.put) / decidedVotes) * 100 : 0;
-
-    // Position within the current 1-minute candle.
-    const minuteIndex = Math.floor(now / CANDLE_PERIOD_MS);
-    const msIntoCandle = now % CANDLE_PERIOD_MS;
-    const msToNextCandle = CANDLE_PERIOD_MS - msIntoCandle;
-    // Progress shows how far the current candle has formed (fills toward the next :00).
-    const progress = Math.min(100, (msIntoCandle / CANDLE_PERIOD_MS) * 100);
-    setAnalysisProgress(progress);
-    setWindowInfo({ remaining: Math.max(0, Math.ceil(msToNextCandle / 1000)), consensusDir, consensusStrength, votes: { ...votes } });
-
-    // A brand-new candle has opened if the minute index advanced past the last one
-    // we acted on. Auto-release the previous live signal so the engine never freezes.
-    const newCandleOpened = minuteIndex > lastSignaledMinute.current;
-    if (newCandleOpened && awaitingOutcome.current) {
-      // Previous signal was never logged — clear it so this candle can be analyzed.
-      awaitingOutcome.current = false;
-    }
-
-    // Fire only right at the candle open (within tolerance) and once per candle.
-    const atCandleOpen = newCandleOpened && msIntoCandle <= ENTRY_TOLERANCE_MS;
-    if (atCandleOpen && coreAligned && candidate !== "WAIT" && candidate === consensusDir && consensusStrength >= WINDOW_CONSENSUS_MIN) {
-      setSignal(candidate);
-      awaitingOutcome.current = true;
-      lastSignaledMinute.current = minuteIndex;
-      setStatus(`SIGNAL ${candidate} released at new 1-min candle — ${custom.name} (${custom.confidence}%), 1:46 consensus ${consensusStrength.toFixed(0)}%. Trade this candle; log the outcome to train the brain.`);
-    } else {
-      if (newCandleOpened && !atCandleOpen) {
-        // Candle advanced but alignment wasn't ready at the open — skip this candle.
-        lastSignaledMinute.current = minuteIndex;
-        setSignal("WAIT");
-      }
-      const guard = custom.vPattern ? " | V-PATTERN BLOCKED" : custom.blacklisted ? " | PATTERN BLACKLISTED" : "";
-      const secsLeft = Math.max(0, Math.ceil(msToNextCandle / 1000));
-      setStatus(`Analyzing 1-min candle — next signal in ${secsLeft}s | candidate ${candidate} | CALL ${call} vs PUT ${put} | 1:46 consensus ${consensusDir} ${consensusStrength.toFixed(0)}% | ${custom.detected ? custom.name : "scanning patterns"}${guard}`);
-    }
+    deepScanActive.current = false;
+    setScanning(false);
   }, [round]);
 
   // ============================================
-  // CONTINUOUS REAL-TIME ANALYSIS LOOP
-  // Runs automatically whenever the screen is connected — no button or timer trigger needed.
-  // Each tick captures a frame, detects candles, auto-detects S/R levels, learns patterns,
-  // and runs the full decision engine. The 00s–05s entry window still fires the pending signal.
+  // DYNAMIC CONTINUOUS OTC TRAP SCAN LOOP
+  // Auto mode runs near the candle transition every 120 seconds.
+  // Re-checks OCR, candle shapes, rejection and sweep evidence across frames.
+  // ============================================
+
+  const runContinuousScan = async (manual: boolean) => {
+    if (deepScanActive.current) return;
+    deepScanActive.current = true;
+    scanIterations.current = 0;
+    setScanning(true);
+    setScanCount(0);
+    setStatus(manual
+      ? "MANUAL OTC TRAP SCAN — multi-frame confirmation running..."
+      : "AUTO OTC TRAP SCAN — multi-frame confirmation running...");
+
+    const maxIterations = manual ? MANUAL_SCAN_ITERATIONS : AUTO_SCAN_MAX_ITERATIONS;
+
+    for (let i = 0; i < maxIterations; i++) {
+      if (!deepScanActive.current) break;
+
+      await analyzeFrame();
+      scanIterations.current = i + 1;
+      setScanCount(i + 1);
+
+      // Track candle-body size shifts between frames (screen capture has no reliable OTC volume feed).
+      const latest = candles.current.at(-1);
+      if (latest) {
+        const prevCandle = candles.current.at(-2);
+        const sizeShift = prevCandle ? Math.abs(latest.body - prevCandle.body) / Math.max(1, prevCandle.body) * 100 : 0;
+        setStatus(
+          `TRAP SCAN — frame ${i + 1}/${manual ? maxIterations : "until candle transition"} | ` +
+          `candles: ${candles.current.length} | OCR: ${prices.current.at(-1)?.toFixed(5) ?? "—"} | ` +
+          `candle-body shift: ${sizeShift.toFixed(0)}% | re-checking trap evidence...`
+        );
+      }
+
+      // Auto scan stops at 58s (just before candle transition)
+      if (!manual) {
+        const seconds = new Date().getSeconds();
+        if (seconds >= 58) break;
+      }
+
+      await new Promise((r) => setTimeout(r, SCAN_INTERVAL_MS));
+    }
+
+    finalizeAnalysis();
+  };
+
+  // ============================================
+  // STRICT 00s–05s ENTRY TIMING
   // ============================================
   useEffect(() => {
-    if (!active) return;
-    let cancelled = false;
-    const timer = window.setInterval(async () => {
-      if (cancelled || busy.current) return;
-      await analyzeFrame();
-      finalizeAnalysis();
-    }, ANALYSIS_INTERVAL_MS);
-    return () => { cancelled = true; window.clearInterval(timer); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, analyzeFrame, finalizeAnalysis]);
+    const timer = window.setInterval(() => {
+      const now = new Date();
+      const seconds = now.getSeconds();
+      const ms = now.getMilliseconds();
+      setCountdown(Math.ceil(60 - seconds - ms / 1000));
 
-  // Log trade outcome — updates ALL participating rules simultaneously
+      if (seconds >= 0 && seconds <= 5 && pending.current && lastSignalMinute.current !== now.getMinutes()) {
+        lastSignalMinute.current = now.getMinutes();
+        setSignal(pending.current);
+        setStatus(`TRADER_YODHA_X_AI signal active: ${pending.current} — entered at 0${seconds}s of new candle.`);
+        pending.current = null;
+      }
+
+      // Run a deep trap scan once every 120 seconds, near the end of a candle.
+      if (active && seconds >= 46 && seconds <= 48 && !deepScanActive.current && now.getTime() - lastAutoScanAt.current >= 120000) {
+        lastAutoScanAt.current = now.getTime();
+        void runContinuousScan(false);
+      }
+    }, 200);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  });
+
+  // Log trade outcome — updates memory, auto patterns, loss streak / reverse tracking
   const logOutcome = (result: Outcome) => {
     if (!analysis || signal === "WAIT") return;
-
-    // Update every participating rule from the unified decision
-    for (const participant of participatingRules.current) {
-      if (participant.type === "MEMORY") {
-        const memory = brain.current.memories.find((m) => m.key === participant.id);
-        if (memory) {
-          if (result === "WIN") { memory.wins++; memory.lossStreak = 0; memory.reverse = false; }
-          else { memory.losses++; memory.lossStreak++; if (memory.lossStreak >= REVERSE_LOSS_STREAK) memory.reverse = true; }
-        }
-      } else if (participant.type === "AUTO_PATTERN") {
-        const ap = brain.current.autoPatterns.find((p) => p.key === participant.id);
-        if (ap) { if (result === "WIN") ap.wins++; else ap.losses++; }
-      } else if (participant.type === "EXTRACTED_RULE") {
-        const rule = brain.current.extractedRules.find((r) => r.id === participant.id);
-        if (rule) {
-          rule.occurrences++;
-          if (result === "WIN") { rule.wins++; rule.trustWeight = Math.min(rule.trustWeight + 2, 95); }
-          else { rule.losses++; rule.trustWeight = Math.max(rule.trustWeight - 5, 40); }
-          // Generate a variant from the live candle shape
-          const variant = generateVariant(rule, analysis.candles, result);
-          if (variant) {
-            brain.current.extractedRules = [...brain.current.extractedRules, variant].slice(-40);
-            setExtractedRulesList([...brain.current.extractedRules]);
-          }
-        }
-      } else if (participant.type === "CUSTOM_PATTERN") {
-        // SELF-LEARNING: track win/loss per custom rule and blacklist repeat losers
-        let mem = brain.current.customPatterns.find((m) => m.key === participant.id);
-        if (!mem) {
-          mem = { key: participant.id, label: CUSTOM_LABELS[participant.id] ?? participant.id, wins: 0, losses: 0, lossStreak: 0, blacklisted: false, lastResult: result };
-          brain.current.customPatterns.push(mem);
-        }
-        mem.lastResult = result;
-        if (result === "WIN") { mem.wins++; mem.lossStreak = 0; mem.blacklisted = false; }
-        else { mem.losses++; mem.lossStreak++; }
-        const decided = mem.wins + mem.losses;
-        const lossRate = decided > 0 ? mem.losses / decided : 0;
-        // Blacklist a pattern that loses too often so the engine stops repeating it
-        mem.blacklisted = decided >= CUSTOM_BLACKLIST_MIN_OCCURRENCES && lossRate >= CUSTOM_BLACKLIST_LOSS_RATE;
-        setCustomPatternList([...brain.current.customPatterns]);
-      }
+    const key = analysis.sequence.join(">");
+    const memory = brain.current.memories.find((item) => item.key === key);
+    if (memory) {
+      if (result === "WIN") { memory.wins++; memory.lossStreak = 0; memory.reverse = false; }
+      else { memory.losses++; memory.lossStreak++; if (memory.lossStreak >= REVERSE_LOSS_STREAK) memory.reverse = true; }
     }
-
-    // If no memory was a participant, still update by sequence key for backward compat
-    if (!participatingRules.current.some((p) => p.type === "MEMORY")) {
-      const key = analysis.sequence.join(">");
-      const memory = brain.current.memories.find((m) => m.key === key);
-      if (memory) {
-        if (result === "WIN") { memory.wins++; memory.lossStreak = 0; memory.reverse = false; }
-        else { memory.losses++; memory.lossStreak++; if (memory.lossStreak >= REVERSE_LOSS_STREAK) memory.reverse = true; }
-      }
+    // Update auto patterns with win/loss
+    for (let len = AUTO_PATTERN_MIN_LENGTH; len <= AUTO_PATTERN_MAX_LENGTH; len++) {
+      if (analysis.candles.length < len) continue;
+      const autoKey = analysis.candles.slice(-len).map(microToken).join(">");
+      const ap = brain.current.autoPatterns.find((p) => p.key === autoKey);
+      if (ap) { if (result === "WIN") ap.wins++; else ap.losses++; }
     }
-
-    // Clear participants for next cycle
-    participatingRules.current = [];
-    lastMatchedRule.current = null;
-
     brain.current.trades.push({ pattern: analysis.sequence.join(" → "), result, price: analysis.price });
     brain.current.winRate = (brain.current.trades.filter((t) => t.result === "WIN").length / brain.current.trades.length) * 100;
     void saveBrain();
     setSignal("WAIT"); setReversed(false);
-    setStatus(`Outcome logged [${result}]. ALL participating rules updated simultaneously — memory, auto-patterns & image rules trust weights adjusted.`);
+    setStatus(`Outcome logged [${result}]. TRADER_YODHA_X_AI OTC memory updated — loss streaks & auto-patterns tracked.`);
   };
 
   // ROI handlers
@@ -2015,7 +1394,7 @@ export default function OTCMarketDashboard() {
   };
 
   const latest = analysis?.candles.at(-1);
-  const entryWindow = analysisProgress >= 100 && !awaitingOutcome.current;
+  const entryWindow = countdown <= 5 || countdown >= 55;
 
   return (
     <div className="min-h-screen bg-[#040814] text-slate-100 font-sans" onMouseMove={mouseMove} onMouseUp={() => { setMoving(false); setResizing(false); }}>
@@ -2023,7 +1402,7 @@ export default function OTCMarketDashboard() {
         <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
           <div>
             <h1 className="text-2xl font-bold text-cyan-400 tracking-wider">TRADER YODHA X AI</h1>
-            <p className="text-slate-500 text-sm">OTC Market Engine — Real-Time Continuous Scan + Auto S/R + Pattern Generator + Reverse Logic</p>
+            <p className="text-slate-500 text-sm">OTC Trap Intelligence — 120s Deep Scan + Candle Vision + Auto S/R + Learning Brain</p>
           </div>
           <div className="flex items-center gap-3">
             <div className="text-right mr-2">
@@ -2044,22 +1423,26 @@ export default function OTCMarketDashboard() {
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* LEFT COLUMN */}
           <div className="space-y-4">
-            {/* LIVE SCAN STATUS — automatic real-time indicator */}
+            {/* SCAN CONTROL — with spinner and scan count */}
             <div className={card}>
-              <div className={`w-full py-4 rounded-xl font-bold text-lg flex items-center justify-center gap-3 ${active ? "bg-cyan-900/40 border border-cyan-700 text-cyan-300" : "bg-slate-800 text-slate-600"}`}>
-                {active && <span className="w-3 h-3 rounded-full bg-emerald-400 animate-pulse" />}
-                {active ? "Live Real-Time Scanning..." : "Scanner Idle — Connect to Start"}
-              </div>
+              <button
+                onClick={() => void runContinuousScan(true)}
+                disabled={!active || scanning}
+                className={`w-full py-4 rounded-xl font-bold text-lg flex items-center justify-center gap-3 ${!active || scanning ? "bg-slate-700 text-slate-500" : "bg-cyan-600 hover:bg-cyan-500 text-white"}`}
+              >
+                {scanning && <Loader2 className="w-6 h-6 animate-spin" />}
+                {scanning ? `DEEP TRAP SCAN RUNNING — ${scanCount} frames` : "FORCE MANUAL TRAP SCAN"}
+              </button>
               <div className="mt-4 flex items-center justify-between text-sm">
-                <span className="text-slate-500">2-Min Analysis:</span>
+                <span className="text-slate-500">Next Candle Entry:</span>
                 <span className={`font-mono text-xl ${entryWindow ? "text-emerald-400 font-bold animate-pulse" : "text-amber-400"}`}>
-                  {awaitingOutcome.current ? "SIGNAL LIVE" : entryWindow ? "READY — ALIGNING" : `${windowInfo.remaining}s left`}
+                  {countdown}s {entryWindow && "— ENTRY WINDOW"}
                 </span>
               </div>
-              {active && (
+              {scanning && (
                 <div className="mt-2 flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-cyan-400 animate-ping" />
-                  <span className="text-xs text-cyan-400 font-mono">Auto-analyzing every {ANALYSIS_INTERVAL_MS}ms — candles, S/R levels, patterns & signal engine</span>
+                  <Loader2 className="w-3 h-3 animate-spin text-cyan-400" />
+                  <span className="text-xs text-cyan-400 font-mono">Re-checking fake breakouts, sweeps, rejection & candle structure...</span>
                 </div>
               )}
             </div>
@@ -2086,8 +1469,6 @@ export default function OTCMarketDashboard() {
                   ["ZigZag Points", stats.zigzag, "text-yellow-400"],
                   ["HH/HL/LH/LL", stats.structure, "text-sky-400"],
                   ["Auto Patterns", stats.autoPatterns, "text-fuchsia-400"],
-                  ["Image Rules", stats.extractedRules, "text-cyan-300"],
-                  ["Custom Rules", customPatternList.length, "text-violet-300"],
                   ["S/R Levels", snrLevels.length, "text-rose-400"],
                 ].map(([label, value, color]) => (
                   <div key={String(label)} className="bg-[#020617] p-3 rounded">
@@ -2098,145 +1479,25 @@ export default function OTCMarketDashboard() {
               </div>
             </div>
 
-            {/* IMAGE PATTERN INTAKE — upload chart screenshots to extract visual rules */}
-            <div className={card}>
-              <h3 className="text-xs font-bold text-slate-400 uppercase mb-3 tracking-wider font-mono flex items-center gap-2">
-                <ImageIcon className="w-3 h-3 text-cyan-300" />
-                Image Pattern Intake
-              </h3>
-              <label className={`w-full py-3 rounded-lg font-bold text-sm flex items-center justify-center gap-2 cursor-pointer ${imageUploading ? "bg-slate-700 text-slate-500" : "bg-cyan-900/60 hover:bg-cyan-800/60 text-cyan-300 border border-cyan-700"}`}>
-                {imageUploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ImageIcon className="w-4 h-4" />}
-                {imageUploading ? "Analyzing image..." : "Upload Chart Screenshot"}
-                <input type="file" accept="image/*" className="hidden" onChange={(e) => void handlePatternImage(e)} disabled={imageUploading} />
-              </label>
-              {imageMetrics && imageMetrics.candleCount > 0 && (
-                <div className="mt-3 space-y-1 text-xs font-mono">
-                  <div className="flex justify-between"><span className="text-slate-500">Candles found:</span><span className="text-cyan-300">{imageMetrics.candleCount}</span></div>
-                  <div className="flex justify-between"><span className="text-slate-500">Avg Body:</span><span className="text-emerald-400">{imageMetrics.avgBodyPct.toFixed(0)}%</span></div>
-                  <div className="flex justify-between"><span className="text-slate-500">Avg Upper Wick:</span><span className="text-amber-400">{imageMetrics.avgUpperWickPct.toFixed(0)}%</span></div>
-                  <div className="flex justify-between"><span className="text-slate-500">Avg Lower Wick:</span><span className="text-amber-400">{imageMetrics.avgLowerWickPct.toFixed(0)}%</span></div>
-                  <div className="flex justify-between"><span className="text-slate-500">Color Flow:</span><span className="text-cyan-300 break-all">{imageMetrics.colorFlow}</span></div>
-                  <div className="flex justify-between"><span className="text-slate-500">Level Behavior:</span><span className="text-orange-400">{imageMetrics.levelBehavior}</span></div>
-                </div>
-              )}
-              {extractedRulesList.length > 0 && (
-                <div className="mt-3">
-                  <div className="text-xs text-slate-500 mb-1.5 font-mono">Stored Rules ({extractedRulesList.length}):</div>
-                  <div className="space-y-1 max-h-40 overflow-y-auto">
-                    {extractedRulesList.slice(-8).reverse().map((rule) => (
-                      <div key={rule.id} className="flex items-center justify-between px-2 py-1.5 rounded bg-[#020617] text-xs font-mono">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${rule.direction === "CALL" ? "bg-emerald-400" : "bg-red-400"}`} />
-                          <span className="text-slate-300 truncate">{rule.name}</span>
-                        </div>
-                        <div className="flex items-center gap-2 flex-shrink-0">
-                          <span className="text-slate-500">{rule.source === "IMAGE" ? "IMG" : "VAR"}</span>
-                          <span className="text-cyan-400">{rule.trustWeight}%</span>
-                          <span className="text-slate-600">{rule.wins}W/{rule.losses}L</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* 2-MINUTE ANALYSIS WINDOW — continuous 24/7 processing before each signal */}
-            {active && (
-              <div className={card}>
-                <h3 className="text-xs font-bold text-slate-400 uppercase mb-3 tracking-wider font-mono">2-Minute Analysis Window</h3>
-                <div className="flex items-center justify-between text-xs font-mono mb-2">
-                  <span className="text-slate-500">{awaitingOutcome.current ? "Signal live — log outcome to resume" : "Processing market"}</span>
-                  <span className="text-violet-300 font-bold">{awaitingOutcome.current ? "PAUSED" : `${windowInfo.remaining}s left`}</span>
-                </div>
-                <div className="h-2 rounded-full bg-[#020617] overflow-hidden">
-                  <div className="h-full bg-gradient-to-r from-violet-500 to-cyan-400 transition-all duration-500" style={{ width: `${analysisProgress}%` }} />
-                </div>
-                <div className="grid grid-cols-3 gap-2 mt-3 text-center text-xs font-mono">
-                  <div className="bg-[#020617] p-2 rounded"><div className="text-slate-500">CALL votes</div><div className="text-emerald-400 font-bold">{windowInfo.votes.call}</div></div>
-                  <div className="bg-[#020617] p-2 rounded"><div className="text-slate-500">PUT votes</div><div className="text-red-400 font-bold">{windowInfo.votes.put}</div></div>
-                  <div className="bg-[#020617] p-2 rounded"><div className="text-slate-500">WAIT</div><div className="text-slate-400 font-bold">{windowInfo.votes.wait}</div></div>
-                </div>
-                <div className="flex justify-between text-xs font-mono mt-2">
-                  <span className="text-slate-500">Window consensus:</span>
-                  <span className={windowInfo.consensusDir === "CALL" ? "text-emerald-400" : windowInfo.consensusDir === "PUT" ? "text-red-400" : "text-slate-400"}>
-                    {windowInfo.consensusDir} {windowInfo.consensusStrength.toFixed(0)}%
-                  </span>
-                </div>
-              </div>
-            )}
-
-            {/* CUSTOM PATTERN ENGINE — image-derived rules with self-learning memory */}
-            <div className={card}>
-              <h3 className="text-xs font-bold text-slate-400 uppercase mb-3 tracking-wider font-mono">Custom Pattern Engine</h3>
-              {active && analysis?.patterns.customPattern.detected ? (
-                <div className="mb-3 p-2.5 rounded-lg bg-[#020617] border border-violet-800/50">
-                  <div className="flex items-center justify-between text-xs font-mono">
-                    <span className="text-violet-300 font-bold truncate">{analysis.patterns.customPattern.name}</span>
-                    <span className={analysis.patterns.customPattern.direction === "CALL" ? "text-emerald-400 font-bold" : "text-red-400 font-bold"}>
-                      {analysis.patterns.customPattern.direction} {analysis.patterns.customPattern.confidence}%
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-1 mt-2">
-                    {analysis.patterns.customPattern.atLevel && <span className="px-1.5 py-0.5 rounded text-[9px] bg-cyan-900/60 text-cyan-300">AT H-LINE</span>}
-                    {analysis.patterns.customPattern.vPattern && <span className="px-1.5 py-0.5 rounded text-[9px] bg-red-900/60 text-red-300">V-PATTERN BLOCKED</span>}
-                    {analysis.patterns.customPattern.blacklisted && <span className="px-1.5 py-0.5 rounded text-[9px] bg-red-900/60 text-red-300">BLACKLISTED</span>}
-                    {analysis.patterns.customPattern.notes.map((n) => (
-                      <span key={n} className="px-1.5 py-0.5 rounded text-[9px] bg-slate-800 text-slate-400">{n}</span>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                <div className="mb-3 text-xs font-mono text-slate-500">{active ? "Scanning candles for a custom setup at a real level..." : "Connect an OTC screen to begin."}</div>
-              )}
-              {customPatternList.length > 0 && (
-                <div>
-                  <div className="text-xs text-slate-500 mb-1.5 font-mono">Self-Learning Memory:</div>
-                  <div className="space-y-1 max-h-44 overflow-y-auto">
-                    {[...customPatternList].sort((a, b) => (b.wins + b.losses) - (a.wins + a.losses)).map((m) => {
-                      const decided = m.wins + m.losses;
-                      const wr = decided > 0 ? Math.round((m.wins / decided) * 100) : 0;
-                      return (
-                        <div key={m.key} className={`flex items-center justify-between px-2 py-1.5 rounded text-xs font-mono ${m.blacklisted ? "bg-red-950/40 border border-red-900/50" : "bg-[#020617]"}`}>
-                          <span className={`truncate ${m.blacklisted ? "text-red-400 line-through" : "text-slate-300"}`}>{m.label}</span>
-                          <div className="flex items-center gap-2 flex-shrink-0">
-                            {m.blacklisted && <span className="text-[9px] text-red-400 font-bold">AVOID</span>}
-                            <span className={wr >= 50 ? "text-emerald-400" : "text-amber-400"}>{wr}%</span>
-                            <span className="text-slate-600">{m.wins}W/{m.losses}L</span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* AUTO S/R LEVELS — fully automatic detection */}
+            {/* AUTO S/R LEVELS — NEW */}
             {active && snrLevels.length > 0 && (
               <div className={card}>
                 <h3 className="text-xs font-bold text-slate-400 uppercase mb-3 tracking-wider font-mono flex items-center gap-2">
                   <Layers className="w-3 h-3 text-rose-400" />
-                  Auto S/R Levels
+                  Auto Horizontal S/R Levels
                 </h3>
-                <div className="space-y-1.5 text-xs font-mono max-h-56 overflow-y-auto">
+                <div className="space-y-1.5 text-xs font-mono max-h-48 overflow-y-auto">
                   {snrLevels.map((level, i) => (
                     <div key={i} className="flex items-center justify-between px-2 py-1.5 rounded bg-[#020617]">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className={`w-2 h-2 rounded-full flex-shrink-0 ${level.type === "RESISTANCE" ? (level.isMajor ? "bg-red-400" : "bg-orange-400") : (level.isMajor ? "bg-emerald-400" : "bg-lime-400")}`} />
-                        <span className={`truncate ${level.type === "RESISTANCE" ? (level.isMajor ? "text-red-400 font-bold" : "text-orange-400") : (level.isMajor ? "text-emerald-400 font-bold" : "text-lime-400")}`}>
-                          {level.isMajor ? "Major " : ""}{level.type === "RESISTANCE" ? "R" : "S"}
-                          {level.isRound && " Round"}
+                      <div className="flex items-center gap-2">
+                        <span className={`w-2 h-2 rounded-full ${level.type === "RESISTANCE" ? "bg-red-400" : "bg-emerald-400"}`} />
+                        <span className={level.type === "RESISTANCE" ? "text-red-400" : "text-emerald-400"}>
+                          {level.type === "RESISTANCE" ? "Resistance" : "Support"}
                         </span>
-                        {level.behavior !== "NONE" && (
-                          <span className={`px-1 rounded text-[9px] flex-shrink-0 ${level.behavior === "BREAK" ? "bg-red-900/60 text-red-300" : "bg-emerald-900/60 text-emerald-300"}`}>
-                            {level.behavior}
-                          </span>
-                        )}
                       </div>
-                      <div className="text-right flex-shrink-0">
+                      <div className="text-right">
                         <span className="text-slate-300">{level.price ? level.price.toFixed(5) : `y:${level.y}`}</span>
-                        <span className="text-slate-500 ml-1.5">({level.touches}x)</span>
+                        <span className="text-slate-500 ml-2">({level.touches}x)</span>
                       </div>
                     </div>
                   ))}
@@ -2285,21 +1546,20 @@ export default function OTCMarketDashboard() {
                     {analysis.patterns.trap.detected ? <AlertTriangle className="w-4 h-4 text-orange-400 animate-pulse" /> : <Shield className="w-4 h-4 text-slate-600" />}
                     <span className="text-slate-400">Trap Detection:</span>
                     <span className={analysis.patterns.trap.detected ? "text-orange-400 font-bold" : "text-slate-600"}>
-                      {analysis.patterns.trap.detected ? `${analysis.patterns.trap.type} → ${analysis.patterns.trap.direction}` : "No trap"}
+                      {analysis.patterns.trap.detected ? `${analysis.patterns.trap.type} → ${analysis.patterns.trap.direction} (${analysis.patterns.trap.score}/100)` : "No confirmed trap"}
                     </span>
                   </div>
+                  {analysis.patterns.trap.detected && (
+                    <div className="ml-6 rounded bg-orange-950/30 border border-orange-800/50 p-2 text-orange-200">
+                      <div className="font-bold mb-1">Trap confirmations</div>
+                      {analysis.patterns.trap.confirmations.map((item, index) => <div key={index}>• {item}</div>)}
+                    </div>
+                  )}
                   <div className="flex items-center gap-2">
                     <Activity className={`w-4 h-4 ${analysis.patterns.autoPrediction.prediction !== "WAIT" ? "text-fuchsia-400" : "text-slate-600"}`} />
                     <span className="text-slate-400">Auto Pattern:</span>
                     <span className={analysis.patterns.autoPrediction.prediction !== "WAIT" ? (analysis.patterns.autoPrediction.prediction === "CALL" ? "text-emerald-400 font-bold" : "text-red-400 font-bold") : "text-slate-600"}>
                       {analysis.patterns.autoPrediction.prediction !== "WAIT" ? `${analysis.patterns.autoPrediction.prediction} (${analysis.patterns.autoPrediction.matched} ${analysis.patterns.autoPrediction.confidence.toFixed(0)}%)` : "No match"}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Cpu className={`w-4 h-4 ${analysis.patterns.extractedRule.detected ? "text-cyan-300" : "text-slate-600"}`} />
-                    <span className="text-slate-400">Image Rule:</span>
-                    <span className={analysis.patterns.extractedRule.detected ? (analysis.patterns.extractedRule.direction === "CALL" ? "text-emerald-400 font-bold" : "text-red-400 font-bold") : "text-slate-600"}>
-                      {analysis.patterns.extractedRule.detected ? `${analysis.patterns.extractedRule.rule} → ${analysis.patterns.extractedRule.direction} (${analysis.patterns.extractedRule.confidence.toFixed(0)}%)` : "No match"}
                     </span>
                   </div>
                   {analysis.reversed && (
@@ -2320,7 +1580,7 @@ export default function OTCMarketDashboard() {
                   <div>Price: {priceText(analysis.price)} {round ? "ROUND SNR" : ""}</div>
                   <div>Structure: {analysis.structure ?? "Awaiting pivot"}</div>
                   <div>Sequence: <span className="text-cyan-300 break-all">{analysis.sequence.join(" → ")}</span></div>
-                  <div>Evidence: <span className="text-emerald-400">{analysis.confidence.toFixed(1)}%</span> <span className="text-slate-600">(CALL {analysis.callTotal} / PUT {analysis.putTotal})</span></div>
+                  <div>Evidence: <span className="text-emerald-400">{analysis.confidence.toFixed(1)}%</span></div>
                   <div>RSI14: {analysis.indicators.rsi14 == null ? "—" : analysis.indicators.rsi14.toFixed(1)}</div>
                   <div className="text-slate-400">{analysis.reasons.join(" • ")}</div>
                 </div>
@@ -2332,7 +1592,7 @@ export default function OTCMarketDashboard() {
           <div className="lg:col-span-2 space-y-4">
             <div className={card}>
               <div className="flex items-center justify-between mb-3">
-                <span className="text-xs font-bold text-slate-400">OTC CHART + CANDLE VISION + AUTO S/R LINES</span>
+                <span className="text-xs font-bold text-slate-400">OTC CHART + CANDLE VISION + ZIGZAG + AUTO S/R LINES</span>
                 {active && <button onClick={() => setLocked((v) => !v)} className="px-3 py-1 rounded text-xs font-bold text-cyan-400 bg-cyan-900/60">{locked ? "ROI Locked" : "Drag / Resize ROI"}</button>}
               </div>
               <div ref={containerRef} className="bg-[#020617] rounded-lg aspect-video flex items-center justify-center overflow-hidden border border-slate-900 relative select-none">
@@ -2348,23 +1608,22 @@ export default function OTCMarketDashboard() {
                 ) : (
                   <div className="text-center">
                     <p className="text-slate-500">Connect OTC chart screen to start TRADER_YODHA_X_AI.</p>
-                    <p className="text-xs text-slate-600 mt-2">The AI reads visible candles and prices — optimized for Quotex / ExpertOption OTC markets.</p>
+                    <p className="text-xs text-slate-600 mt-2">The AI reads visible candles and price action, then looks for confirmed fake breakouts, liquidity sweeps and rejection patterns. It cannot see actual trader positions.</p>
                   </div>
                 )}
               </div>
               <canvas ref={canvasRef} className="hidden" />
               <canvas ref={ocrCanvasRef} className="hidden" />
-              <canvas ref={imageCanvasRef} className="hidden" />
               <div className="mt-3 px-4 py-2 bg-[#020617] rounded-lg border-l-4 border-cyan-500 flex items-center gap-2">
-                {active && <span className="w-3 h-3 rounded-full bg-cyan-400 animate-ping flex-shrink-0" />}
+                {scanning && <Loader2 className="w-4 h-4 animate-spin text-cyan-400 flex-shrink-0" />}
                 <p className="text-xs text-slate-400"><strong className="text-cyan-400">Status:</strong> {status}</p>
               </div>
             </div>
 
             <div className={`${card} p-6`}>
               <div className="flex items-center justify-between mb-4">
-                <span className="px-3 py-1 bg-amber-900/50 text-amber-300 text-xs font-bold rounded">TRADER YODHA X — OTC SIGNAL ENGINE</span>
-                <span className="text-xs text-slate-500 font-mono flex items-center gap-1"><Activity className="w-3 h-3" />00s–05s Entry Window</span>
+                <span className="px-3 py-1 bg-amber-900/50 text-amber-300 text-xs font-bold rounded">TRADER YODHA X — OTC TRAP-FIRST SIGNAL ENGINE</span>
+                <span className="text-xs text-slate-500 font-mono flex items-center gap-1"><Activity className="w-3 h-3" />2-Minute Deep Trap Scan</span>
               </div>
               <div className="text-center py-8">
                 <div className={`inline-block px-14 py-6 rounded-2xl text-6xl font-black tracking-widest border-4 ${signal === "CALL" ? "bg-emerald-500/10 border-emerald-400 text-emerald-400" : signal === "PUT" ? "bg-red-500/10 border-red-400 text-red-400" : "bg-slate-800 border-slate-700 text-slate-600"}`}>
@@ -2372,38 +1631,6 @@ export default function OTCMarketDashboard() {
                 </div>
                 {reversed && signal !== "WAIT" && <div className="mt-3 text-orange-400 text-sm font-bold animate-pulse">Signal Reversed via Loss-Streak Logic</div>}
               </div>
-
-              {/* COMBINED SCORE BREAKDOWN — shows every logic that contributed */}
-              {analysis && analysis.scoreBreakdown.length > 0 && (
-                <div className="border-t border-slate-800 pt-4 mb-4">
-                  <div className="flex items-center justify-between mb-3">
-                    <span className="text-xs font-bold text-slate-400 uppercase tracking-wider font-mono">Combined Score Breakdown</span>
-                    <span className="text-xs font-mono">
-                      <span className="text-emerald-400">CALL {analysis.callTotal}</span>
-                      <span className="text-slate-600 mx-1">vs</span>
-                      <span className="text-red-400">PUT {analysis.putTotal}</span>
-                    </span>
-                  </div>
-                  <div className="space-y-1.5 max-h-56 overflow-y-auto">
-                    {analysis.scoreBreakdown.map((contrib, i) => (
-                      <div key={i} className="flex items-center justify-between px-3 py-1.5 rounded bg-[#020617] text-xs font-mono">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${contrib.direction === "CALL" ? "bg-emerald-400" : "bg-red-400"}`} />
-                          <span className="text-slate-300 truncate">{contrib.logic}</span>
-                          <span className="text-slate-600 truncate hidden sm:inline">{contrib.detail}</span>
-                        </div>
-                        <span className={`flex-shrink-0 font-bold ${contrib.direction === "CALL" ? "text-emerald-400" : "text-red-400"}`}>
-                          {contrib.logic === "REVERSE LOGIC" ? "FLIP" : `+${contrib.weight}`}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                  <div className="mt-2 text-center text-xs font-mono text-slate-500">
-                    Combined Confidence: <span className={analysis.confidence >= SIGNAL_THRESHOLD ? "text-cyan-400 font-bold" : "text-slate-600"}>{analysis.confidence.toFixed(1)}%</span>
-                    <span className="text-slate-600"> (threshold {SIGNAL_THRESHOLD}%)</span>
-                  </div>
-                </div>
-              )}
               {signal !== "WAIT" && (
                 <div className="border-t border-slate-800 pt-4">
                   <p className="text-xs text-slate-400 text-center mb-3">Log outcome to train the live OTC brain:</p>
