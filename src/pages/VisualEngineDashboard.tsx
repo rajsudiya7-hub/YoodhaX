@@ -1,14 +1,23 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "@/lib/auth-context";
 import {
-  startScreenShare,
-  stopScreenShare,
-  captureFrame,
-  analyzeFrameForCandles,
-  isScreenShareActive,
-  type CandleData,
-} from "@/lib/screen-observer";
+  fetchSymbols,
+  fetchCandles,
+  fetchPrice,
+  connectLivePriceFeed,
+  MarketDataError,
+  type MarketSymbol,
+  type MarketCandle,
+  type LivePriceEvent,
+} from "@/lib/market-data-client";
+import {
+  loadEngineState,
+  saveEngineState,
+  generateEngineSignal,
+  secondsUntilNextMinuteClose,
+  type EngineSignal,
+} from "@/lib/ai-engine-v2";
 import {
   loadPatternsFromStorage,
   loadPatternsFromSupabase,
@@ -18,12 +27,6 @@ import {
   type LearningStats,
 } from "@/lib/pattern-brain";
 import {
-  makeDecision,
-  type DecisionResult,
-  type TradingDecision,
-} from "@/lib/decision-engine";
-import {
-  Eye,
   Brain,
   TrendingUp,
   TrendingDown,
@@ -32,15 +35,14 @@ import {
   Database,
   Wifi,
   WifiOff,
-  Play,
-  Square,
-  RefreshCw,
   Shield,
   Target,
   AlertTriangle,
-  CheckCircle,
-  Monitor,
-  Radio,
+  BarChart3,
+  Clock,
+  Zap,
+  RefreshCw,
+  Eye,
 } from "lucide-react";
 
 function YoddhaLogo({ size = 40 }: { size?: number }) {
@@ -67,258 +69,281 @@ function YoddhaLogo({ size = 40 }: { size?: number }) {
   );
 }
 
-function DecisionBadge({ decision }: { decision: TradingDecision }) {
-  const config = {
-    BUY: { bg: "bg-[#00ff88]/30", text: "text-[#00ff88]", border: "border-[#00ff88]/50", icon: TrendingUp },
-    SELL: { bg: "bg-red-500/30", text: "text-red-500", border: "border-red-500/50", icon: TrendingDown },
-    WAIT: { bg: "bg-yellow-500/30", text: "text-yellow-500", border: "border-yellow-500/50", icon: Minus },
-  };
+// ==========================================
+// MINI CANDLE CHART (real candles)
+// ==========================================
 
-  const c = config[decision];
-  const Icon = c.icon;
+function LiveCandleChart({ candles }: { candles: MarketCandle[] }) {
+  const view = candles.slice(-60);
+
+  if (view.length === 0) {
+    return (
+      <div className="text-center py-12 text-gray-500 text-sm">
+        Waiting for live candle data...
+      </div>
+    );
+  }
+
+  const maxHigh = Math.max(...view.map((c) => c.high));
+  const minLow = Math.min(...view.map((c) => c.low));
+  const range = maxHigh - minLow || 1;
 
   return (
-    <span className={`px-4 py-2 rounded-lg text-lg font-bold border ${c.bg} ${c.text} ${c.border} flex items-center gap-2`}>
-      <Icon className="w-6 h-6" />
-      {decision}
-    </span>
+    <div>
+      <div className="flex items-end gap-[2px] h-44">
+        {view.map((candle, i) => {
+          const isGreen = candle.close >= candle.open;
+          const color = isGreen ? "#00ff88" : "#ef4444";
+          const top = ((maxHigh - candle.high) / range) * 100;
+          const bottom = ((maxHigh - candle.low) / range) * 100;
+          const bodyHigh = ((maxHigh - Math.max(candle.open, candle.close)) / range) * 100;
+          const bodyLow = ((maxHigh - Math.min(candle.open, candle.close)) / range) * 100;
+
+          return (
+            <div key={candle.time} className="flex-1 relative h-full group">
+              <div
+                className="absolute left-1/2 -translate-x-1/2 w-[2px]"
+                style={{ top: `${top}%`, height: `${Math.max(1, bodyHigh - top)}%`, background: color }}
+              />
+              <div
+                className="absolute left-0 right-0 rounded-[1px]"
+                style={{ top: `${bodyHigh}%`, height: `${Math.max(2, bodyLow - bodyHigh)}%`, background: color, opacity: i === view.length - 1 ? 1 : 0.85 }}
+              />
+              <div
+                className="absolute left-1/2 -translate-x-1/2 w-[2px]"
+                style={{ top: `${bodyLow}%`, height: `${Math.max(1, bottom - bodyLow)}%`, background: color }}
+              />
+              <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 opacity-0 group-hover:opacity-100 transition-opacity z-20 pointer-events-none">
+                <div className="bg-[#1a1a2e] border border-[#FFD700]/40 rounded-lg p-2 text-xs whitespace-nowrap">
+                  <div className="text-gray-400">{new Date(candle.time * 1000).toLocaleTimeString()}</div>
+                  <div className="text-white">O {candle.open.toFixed(5)}</div>
+                  <div className="text-white">H {candle.high.toFixed(5)}</div>
+                  <div className="text-white">L {candle.low.toFixed(5)}</div>
+                  <div className="text-white">C {candle.close.toFixed(5)}</div>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <div className="flex justify-between text-xs text-gray-500 mt-2">
+        <span>L {minLow.toFixed(5)}</span>
+        <span>H {maxHigh.toFixed(5)}</span>
+      </div>
+    </div>
   );
 }
 
-function getStatusColor(decision: TradingDecision): string {
-  return decision === "BUY" ? "border-[#00ff88]" : decision === "SELL" ? "border-red-500" : "border-yellow-500";
-}
+// ==========================================
+// MAIN DASHBOARD
+// ==========================================
 
 export default function VisualEngineDashboard() {
   const navigate = useNavigate();
-  const { user, logout, isLoading } = useAuth();
+  const { user, isLoading } = useAuth();
 
-  const [isScreenSharing, setIsScreenSharing] = useState(false);
-  const [currentCandles, setCurrentCandles] = useState<CandleData[]>([]);
-  const [currentDecision, setCurrentDecision] = useState<DecisionResult | null>(null);
-  const [learningStats, setLearningStats] = useState<LearningStats | null>(null);
-  const [topPatterns, setTopPatterns] = useState<PatternSequence[]>([]);
-  const [isLearning, setIsLearning] = useState(false);
-  const [captureCount, setCaptureCount] = useState(0);
+  const [symbols, setSymbols] = useState<MarketSymbol[]>([]);
+  const [selectedSymbol, setSelectedSymbol] = useState("EUR/USD");
+  const [candles, setCandles] = useState<MarketCandle[]>([]);
+  const [livePrice, setLivePrice] = useState<number | null>(null);
+  const [priceDirection, setPriceDirection] = useState<"up" | "down" | "neutral">("neutral");
+  const [connectionStatus, setConnectionStatus] = useState<"connecting" | "connected" | "error">("connecting");
+  const [wsStatus, setWsStatus] = useState<"connecting" | "connected" | "error" | "closed">("connecting");
+  const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
+  const [lastCandleCloseAt, setLastCandleCloseAt] = useState<number | null>(null);
+  const [engineSignal, setEngineSignal] = useState<EngineSignal | null>(null);
+  const [countdown, setCountdown] = useState(60);
+  const [analysisStatus, setAnalysisStatus] = useState<"idle" | "analyzing" | "waiting">("idle");
   const [error, setError] = useState<string | null>(null);
 
-  const captureIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const [learningStats, setLearningStats] = useState<LearningStats | null>(null);
+  const [topPatterns, setTopPatterns] = useState<PatternSequence[]>([]);
 
-  // Initialize on mount
+  const lastAnalyzedRef = useRef<number | null>(null);
+  const analyzingRef = useRef(false);
+
+  // Load pattern memory (legacy) + new engine state on mount
   useEffect(() => {
     loadPatternsFromStorage();
     loadPatternsFromSupabase(user?.id);
-    updateStats();
-  }, [user?.id]);
-
-  // Update stats
-  const updateStats = useCallback(() => {
     const stats = getLearningStats();
     setLearningStats(stats);
-    const patterns = getTopPatterns(10);
-    setTopPatterns(patterns);
-  }, []);
+    setTopPatterns(getTopPatterns(10));
 
-  // Start/Stop screen share using navigator.mediaDevices.getDisplayMedia
-  const handleScreenShareToggle = async () => {
-    if (isScreenSharing) {
-      // STOP SCREEN SHARE
-      stopScreenShare();
-      setIsScreenSharing(false);
-      if (captureIntervalRef.current) {
-        clearInterval(captureIntervalRef.current);
-        captureIntervalRef.current = null;
-      }
-    } else {
-      // START SCREEN SHARE - Using pure Web API
-      try {
-        // Call navigator.mediaDevices.getDisplayMedia directly
-        const stream = await navigator.mediaDevices.getDisplayMedia({
-          video: {
-            displaySurface: "browser",
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
-            frameRate: { ideal: 30 },
-          },
-          audio: false,
-        });
+    const engineState = loadEngineState();
+    lastAnalyzedRef.current = engineState.lastAnalyzedCandleTime;
+    setEngineSignal(engineState.lastSignal);
+  }, [user?.id]);
 
-        // Create hidden video element for streaming
-        const video = document.createElement("video");
-        video.srcObject = stream;
-        video.style.display = "none";
-        video.id = "yoddha-hidden-video-stream";
-        video.muted = true;
-        video.playsInline = true;
-        document.body.appendChild(video);
-        await video.play();
-
-        // Create hidden canvas for frame capture
-        const canvas = document.createElement("canvas");
-        canvas.width = 1920;
-        canvas.height = 1080;
-        canvas.style.display = "none";
-        canvas.id = "yoddha-hidden-frame-canvas";
-        document.body.appendChild(canvas);
-
-        const ctx = canvas.getContext("2d", { willReadFrequently: true });
-
-        // Store references globally for capture
-        (window as any).__yoddha_screen_stream = stream;
-        (window as any).__yoddha_hidden_video = video;
-        (window as any).__yoddha_hidden_canvas = canvas;
-        (window as any).__yoddha_hidden_ctx = ctx;
-
-        // Handle stream end
-        stream.getVideoTracks()[0].onended = () => {
-          handleScreenShareToggle();
-        };
-
-        setIsScreenSharing(true);
-        setError(null);
-
-        // Start frame capture loop every 2 seconds
-        captureIntervalRef.current = setInterval(() => {
-          handleCapture();
-        }, 2000);
-      } catch (err: any) {
-        console.error("[YODDHA AI] Screen share error:", err);
-        setError(err?.message || "Failed to start screen share. Please allow permissions.");
-        setIsScreenSharing(false);
-      }
-    }
-  };
-
-  // Capture and analyze frame from hidden video element
-  const handleCapture = useCallback(() => {
-    const video = (window as any).__yoddha_hidden_video;
-    const canvas = (window as any).__yoddha_hidden_canvas;
-    const ctx = (window as any).__yoddha_hidden_ctx;
-
-    if (!video || !canvas || !ctx) return;
-
-    try {
-      // Draw current video frame to hidden canvas
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-
-      // Get image data for analysis
-      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-
-      setCaptureCount((prev) => prev + 1);
-
-      // Analyze candles from pixel data
-      const candles = analyzeCandleColors(imageData);
-      setCurrentCandles(candles);
-
-      // Make decision
-      if (candles.length > 0) {
-        const decision = makeDecision(candles);
-        setCurrentDecision(decision);
-      }
-
-      // Update stats
-      updateStats();
-
-      // Simulate learning
-      if (candles.length >= 3) {
-        setIsLearning(true);
-        setTimeout(() => setIsLearning(false), 500);
-      }
-    } catch (err) {
-      console.error("[YODDHA AI] Capture error:", err);
-    }
-  }, [updateStats]);
-
-  // Analyze image data for candle colors (GREEN/RED detection)
-  function analyzeCandleColors(imageData: ImageData): CandleData[] {
-    const candles: CandleData[] = [];
-    const data = imageData.data;
-    const width = imageData.width;
-    const height = imageData.height;
-
-    const step = 10; // Pixel step for performance
-    let greenCount = 0;
-    let redCount = 0;
-
-    for (let y = 0; y < height; y += step) {
-      for (let x = 0; x < width; x += step) {
-        const idx = (y * width + x) * 4;
-        const r = data[idx];
-        const g = data[idx + 1];
-        const b = data[idx + 2];
-
-        // GREEN candle detection: high green, low red
-        const isGreen = g > 200 && r < 100 && b < 150;
-        // RED candle detection: high red, low green
-        const isRed = r > 200 && g < 100 && b < 100;
-
-        if (isGreen) greenCount++;
-        if (isRed) redCount++;
-      }
-    }
-
-    // Create candle data from detected colors
-    const halfWidth = Math.floor(width / 2);
-    const candleWidth = 20;
-
-    // Add GREEN candles
-    const greenCandleCount = Math.min(5, Math.ceil(greenCount / 1000));
-    for (let i = 0; i < greenCandleCount; i++) {
-      candles.push({
-        x: halfWidth - (greenCandleCount - i) * candleWidth,
-        y: height - 200 - Math.random() * 100,
-        width: candleWidth - 2,
-        height: 50 + Math.random() * 50,
-        color: "GREEN",
-        openPrice: 100,
-        closePrice: 105,
-        highPrice: 108,
-        lowPrice: 98,
-        pattern: "GREEN_CANDLE",
-      });
-    }
-
-    // Add RED candles
-    const redCandleCount = Math.min(5, Math.ceil(redCount / 1000));
-    for (let i = 0; i < redCandleCount; i++) {
-      candles.push({
-        x: halfWidth + i * candleWidth,
-        y: height - 200 - Math.random() * 100,
-        width: candleWidth - 2,
-        height: 50 + Math.random() * 50,
-        color: "RED",
-        openPrice: 105,
-        closePrice: 100,
-        highPrice: 108,
-        lowPrice: 98,
-        pattern: "RED_CANDLE",
-      });
-    }
-
-    return candles;
-  }
-
-  // Manual capture
-  const handleManualCapture = () => {
-    handleCapture();
-  };
-
-  // Cleanup on unmount
+  // Load symbol list
   useEffect(() => {
-    return () => {
-      if (captureIntervalRef.current) {
-        clearInterval(captureIntervalRef.current);
-      }
-      const stream = (window as any).__yoddha_screen_stream;
-      if (stream) {
-        stream.getTracks().forEach((track: MediaStreamTrack) => track.stop());
-      }
-      const video = (window as any).__yoddha_hidden_video;
-      const canvas = (window as any).__yoddha_hidden_canvas;
-      if (video) video.remove();
-      if (canvas) canvas.remove();
-    };
+    fetchSymbols()
+      .then((list) => {
+        setSymbols(list);
+        setError(null);
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : "Failed to load symbols");
+        setConnectionStatus("error");
+      });
   }, []);
+
+  // Fetch candles + seed price
+  const loadCandles = useCallback(async () => {
+    try {
+      const res = await fetchCandles(selectedSymbol, "1m", 250);
+      setCandles(res.candles);
+      setLastUpdate(new Date(res.fetched_at));
+      setConnectionStatus("connected");
+      setError(null);
+    } catch (err) {
+      const msg = err instanceof MarketDataError ? err.message : "Failed to load candle data";
+      setError(msg);
+      setConnectionStatus("error");
+    }
+  }, [selectedSymbol]);
+
+  useEffect(() => {
+    setCandles([]);
+    setLivePrice(null);
+    setEngineSignal(null);
+    loadCandles();
+    fetchPrice(selectedSymbol)
+      .then((p) => {
+        setLivePrice(p.price);
+        setLastUpdate(new Date(p.fetched_at));
+        setConnectionStatus("connected");
+      })
+      .catch(() => {
+        // Price endpoint failure is non-fatal if candles work; error banner shows otherwise
+      });
+  }, [selectedSymbol, loadCandles]);
+
+  // WebSocket live price feed
+  useEffect(() => {
+    const disconnect = connectLivePriceFeed(
+      selectedSymbol,
+      (event: LivePriceEvent) => {
+        setLivePrice((prev) => {
+          if (prev !== null && event.price !== prev) {
+            setPriceDirection(event.price > prev ? "up" : event.price < prev ? "down" : "neutral");
+          }
+          return event.price;
+        });
+        setLastUpdate(new Date(event.timestamp));
+        setConnectionStatus("connected");
+      },
+      (status) => {
+        if (status === "connected") setWsStatus("connected");
+        else if (status === "error") setWsStatus("error");
+      },
+    );
+    return disconnect;
+  }, [selectedSymbol]);
+
+  // Candle countdown (1-minute heartbeat)
+  useEffect(() => {
+    const tick = () => {
+      const secs = secondsUntilNextMinuteClose();
+      setCountdown(secs);
+    };
+    tick();
+    const interval = setInterval(tick, 250);
+    return () => clearInterval(interval);
+  }, []);
+
+  // THE 1-MINUTE ENGINE LOOP: analyze only newly closed candles
+  const analyzeOnCandleClose = useCallback(async () => {
+    if (analyzingRef.current) return;
+    analyzingRef.current = true;
+    try {
+      setAnalysisStatus("analyzing");
+      const res = await fetchCandles(selectedSymbol, "1m", 250);
+
+      // Last closed candle = last candle whose open time is at least 1 minute in the past.
+      const nowSec = Math.floor(Date.now() / 1000);
+      const closedCandles = res.candles.filter((c) => c.time + 60 <= nowSec);
+      if (closedCandles.length === 0) {
+        setAnalysisStatus("waiting");
+        return;
+      }
+      const latestClosed = closedCandles[closedCandles.length - 1];
+
+      // Never analyze the same closed candle twice
+      if (lastAnalyzedRef.current === latestClosed.time) {
+        setAnalysisStatus("waiting");
+        return;
+      }
+
+      const signal = generateEngineSignal(res.candles, latestClosed.time + 60);
+      if (!signal) {
+        setAnalysisStatus("waiting");
+        return;
+      }
+
+      lastAnalyzedRef.current = latestClosed.time;
+      saveEngineState({ lastAnalyzedCandleTime: latestClosed.time, lastSignal: signal });
+      setEngineSignal(signal);
+      setLastCandleCloseAt(latestClosed.time + 60);
+      setLastUpdate(new Date(res.fetched_at));
+      setConnectionStatus("connected");
+      setError(null);
+
+      // Refresh pattern stats (legacy memory untouched, read-only here)
+      setLearningStats(getLearningStats());
+      setTopPatterns(getTopPatterns(10));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Analysis failed");
+      setConnectionStatus("error");
+      setAnalysisStatus("idle");
+    } finally {
+      analyzingRef.current = false;
+    }
+  }, [selectedSymbol]);
+
+  // Trigger analysis right after each minute boundary
+  useEffect(() => {
+    if (countdown === 60 || countdown === 59) {
+      // Only fire once per boundary and only when we have candle data
+      if (candles.length > 0 && analysisStatus !== "analyzing") {
+        analyzeOnCandleClose();
+      }
+    }
+  }, [countdown, candles.length, analysisStatus, analyzeOnCandleClose]);
+
+  // Periodic refresh of candles as backup for WS gaps
+  useEffect(() => {
+    const interval = setInterval(() => {
+      loadCandles();
+    }, 60_000);
+    return () => clearInterval(interval);
+  }, [loadCandles]);
+
+  const decision = engineSignal?.signal ?? "WAIT";
+
+  const decisionConfig = {
+    CALL: { bg: "bg-[#00ff88]/20", text: "text-[#00ff88]", border: "border-[#00ff88]/60", icon: TrendingUp, label: "CALL" },
+    PUT: { bg: "bg-red-500/20", text: "text-red-500", border: "border-red-500/60", icon: TrendingDown, label: "PUT" },
+    WAIT: { bg: "bg-yellow-500/20", text: "text-yellow-500", border: "border-yellow-500/60", icon: Minus, label: "WAIT" },
+  }[decision];
+
+  const DecisionIcon = decisionConfig.icon;
+
+  const statusColor = connectionStatus === "connected" ? "text-[#00ff88]" : connectionStatus === "error" ? "text-red-500" : "text-yellow-500";
+
+  const indicatorRows = useMemo(() => {
+    if (!engineSignal) return [];
+    const s = engineSignal.snapshot;
+    return [
+      { name: "EMA 20", value: s.ema20 },
+      { name: "EMA 50", value: s.ema50 },
+      { name: "EMA 170", value: s.ema170 },
+      { name: "EMA 200", value: s.ema200 },
+      { name: "RSI 14", value: s.rsi14 },
+      { name: "Support", value: s.support },
+      { name: "Resistance", value: s.resistance },
+    ].filter((r) => r.value !== null) as { name: string; value: number }[];
+  }, [engineSignal]);
 
   if (isLoading || !user) {
     return (
@@ -330,49 +355,61 @@ export default function VisualEngineDashboard() {
 
   return (
     <div className="min-h-screen bg-[#0d0d1a] text-white relative overflow-hidden">
-      {/* Background Effects */}
       <div className="absolute inset-0 bg-gradient-to-br from-[#1a1a2e]/50 via-transparent to-[#0d0d1a]" />
       <div className="absolute top-1/4 left-1/4 w-96 h-96 bg-[#FFD700]/5 rounded-full blur-3xl" />
       <div className="absolute bottom-1/4 right-1/4 w-96 h-96 bg-[#00ff88]/5 rounded-full blur-3xl" />
 
-      {/* HEADER WITH SCREEN SHARE BUTTON */}
+      {/* HEADER */}
       <header className="relative z-10 border-b border-[#FFD700]/30 bg-[#0d0d1a]/95 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-4 py-3">
-          {/* Top Row: Logo + Title + Monitoring Status */}
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center justify-between mb-3 flex-wrap gap-3">
             <div className="flex items-center gap-3">
               <YoddhaLogo size={48} />
               <div>
                 <h1 className="text-2xl font-bold text-[#FFD700]">YODDHA X AI</h1>
-                <p className="text-xs text-[#00ff88]">Visual Pattern Learning Engine</p>
+                <p className="text-xs text-[#00ff88]">1-Minute AI Engine — Live Market Data</p>
               </div>
             </div>
 
-            {/* MONITORING ACTIVE INDICATOR */}
-            {isScreenSharing && (
-              <div className="flex items-center gap-2 px-4 py-2 rounded-xl bg-[#00ff88]/20 border border-[#00ff88]/50 animate-pulse">
-                <Radio className="w-5 h-5 text-[#00ff88] animate-ping" />
-                <span className="text-sm font-bold text-[#00ff88]">MONITORING ACTIVE</span>
+            <div className="flex items-center gap-3">
+              {/* Connection status */}
+              <div className={`flex items-center gap-2 px-4 py-2 rounded-xl border ${
+                connectionStatus === "connected"
+                  ? "bg-[#00ff88]/10 border-[#00ff88]/40"
+                  : connectionStatus === "error"
+                  ? "bg-red-500/10 border-red-500/50"
+                  : "bg-yellow-500/10 border-yellow-500/40"
+              }`}>
+                {connectionStatus === "connected" ? (
+                  <Wifi className="w-5 h-5 text-[#00ff88]" />
+                ) : connectionStatus === "error" ? (
+                  <WifiOff className="w-5 h-5 text-red-500" />
+                ) : (
+                  <Activity className="w-5 h-5 text-yellow-500 animate-pulse" />
+                )}
+                <span className={`text-sm font-bold ${statusColor}`}>
+                  {connectionStatus === "error" ? "DATA CONNECTION ERROR" : connectionStatus === "connected" ? "LIVE" : "CONNECTING"}
+                </span>
               </div>
-            )}
 
-            {/* Screen Share Button - Prominent in Header */}
-            <button
-              onClick={handleScreenShareToggle}
-              className={`px-6 py-3 rounded-xl font-bold transition-all flex items-center gap-3 ${
-                isScreenSharing
-                  ? "bg-red-500 hover:bg-red-600 text-white shadow-lg shadow-red-500/30"
-                  : "bg-gradient-to-r from-[#FFD700] to-[#FFA500] hover:from-[#FFE44D] hover:to-[#FFB833] text-black shadow-lg shadow-[#FFD700]/30"
-              }`}
-            >
-              <Monitor className="w-6 h-6" />
-              {isScreenSharing ? "STOP SCREEN SHARE" : "START SCREEN SHARE"}
-            </button>
+              {/* Symbol selector */}
+              <select
+                value={selectedSymbol}
+                onChange={(e) => setSelectedSymbol(e.target.value)}
+                className="px-4 py-2 rounded-xl bg-[#1a1a2e] border border-[#FFD700]/40 text-[#FFD700] font-bold focus:outline-none focus:border-[#FFD700]"
+              >
+                {symbols.length === 0 && <option>Loading...</option>}
+                {symbols.map((s) => (
+                  <option key={s.symbol} value={s.symbol}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           {/* Bottom Row: Navigation + User */}
           <div className="flex items-center justify-between">
-            {/* Navigation */}
             <div className="flex items-center gap-2">
               <button
                 onClick={() => navigate("/dashboard/otc")}
@@ -391,7 +428,6 @@ export default function VisualEngineDashboard() {
               </button>
             </div>
 
-            {/* User Info */}
             <div className="flex items-center gap-4">
               <div className="text-right">
                 <p className="text-sm font-medium text-white">{user.name}</p>
@@ -406,192 +442,273 @@ export default function VisualEngineDashboard() {
         </div>
       </header>
 
-      {/* Main Content */}
       <main className="relative z-10 max-w-7xl mx-auto px-4 py-8">
-        {/* Status Indicators */}
-        <div className="mb-8">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <div className="bg-[#1a1a2e]/80 backdrop-blur-sm rounded-xl p-4 border border-[#FFD700]/20">
-              <div className="flex items-center gap-2 mb-2">
-                {isScreenSharing ? (
-                  <Wifi className="w-5 h-5 text-[#00ff88]" />
-                ) : (
-                  <WifiOff className="w-5 h-5 text-gray-500" />
-                )}
-                <span className="text-sm text-gray-400">Connection</span>
-              </div>
-              <p className={`font-bold text-lg ${isScreenSharing ? "text-[#00ff88]" : "text-gray-500"}`}>
-                {isScreenSharing ? "STREAMING" : "INACTIVE"}
-              </p>
-            </div>
-
-            <div className="bg-[#1a1a2e]/80 backdrop-blur-sm rounded-xl p-4 border border-[#FFD700]/20">
-              <div className="flex items-center gap-2 mb-2">
-                <Activity className="w-5 h-5 text-[#FFD700]" />
-                <span className="text-sm text-gray-400">Frames Captured</span>
-              </div>
-              <p className="font-bold text-lg text-[#FFD700]">{captureCount}</p>
-            </div>
-
-            <div className="bg-[#1a1a2e]/80 backdrop-blur-sm rounded-xl p-4 border border-[#FFD700]/20">
-              <div className="flex items-center gap-2 mb-2">
-                <Database className="w-5 h-5 text-cyan-400" />
-                <span className="text-sm text-gray-400">Patterns Learned</span>
-              </div>
-              <p className="font-bold text-lg text-cyan-400">{learningStats?.totalPatterns || 0}</p>
-            </div>
-
-            <div className="bg-[#1a1a2e]/80 backdrop-blur-sm rounded-xl p-4 border border-[#FFD700]/20">
-              <div className="flex items-center gap-2 mb-2">
-                <Brain className={`w-5 h-5 ${isLearning ? "text-[#00ff88] animate-pulse" : "text-gray-500"}`} />
-                <span className="text-sm text-gray-400">Learning</span>
-              </div>
-              <p className={`font-bold text-lg ${isLearning ? "text-[#00ff88]" : "text-gray-500"}`}>
-                {isLearning ? "ACTIVE" : "IDLE"}
-              </p>
-            </div>
-          </div>
-        </div>
-
+        {/* Error banner */}
         {error && (
           <div className="mb-6 p-4 bg-red-500/20 border border-red-500/50 rounded-xl flex items-center gap-2">
-            <AlertTriangle className="w-5 h-5 text-red-500" />
-            <p className="text-red-400">{error}</p>
+            <AlertTriangle className="w-5 h-5 text-red-500 shrink-0" />
+            <div>
+              <p className="text-red-400 font-bold">DATA CONNECTION ERROR</p>
+              <p className="text-red-400/80 text-sm">{error}</p>
+            </div>
           </div>
         )}
 
-        {/* Decision Panel */}
-        <div className="mb-8">
-          <div
-            className={`bg-[#1a1a2e]/80 backdrop-blur-sm rounded-2xl border-2 p-8 transition-all ${
-              currentDecision ? getStatusColor(currentDecision.decision) : "border-[#FFD700]/20"
-            }`}
-          >
-            <div className="flex items-center justify-between mb-6">
-              <div className="flex items-center gap-3">
-                <Target className="w-6 h-6 text-[#FFD700]" />
-                <h2 className="text-xl font-bold text-[#FFD700]">AI Decision</h2>
-              </div>
-              <button
-                onClick={handleManualCapture}
-                disabled={!isScreenSharing}
-                className={`px-4 py-2 rounded-lg flex items-center gap-2 transition-all ${
-                  isScreenSharing
-                    ? "bg-[#FFD700]/20 border border-[#FFD700] text-[#FFD700] hover:bg-[#FFD700]/30"
-                    : "bg-gray-700 text-gray-500 cursor-not-allowed"
-                }`}
-              >
-                <RefreshCw className="w-4 h-4" />
-                Capture Frame
-              </button>
+        {/* Status strip */}
+        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-4 mb-8">
+          <div className="bg-[#1a1a2e]/80 rounded-xl p-4 border border-[#FFD700]/20">
+            <div className="flex items-center gap-2 mb-2">
+              <BarChart3 className="w-4 h-4 text-[#FFD700]" />
+              <span className="text-xs text-gray-400">Symbol</span>
             </div>
+            <p className="font-bold text-lg text-[#FFD700]">{selectedSymbol}</p>
+          </div>
 
-            {/* Decision Display */}
-            <div className="text-center mb-6">
-              {currentDecision ? (
-                <div className="space-y-4">
-                  <DecisionBadge decision={currentDecision.decision} />
-                  <div className="text-4xl font-mono font-bold text-white">Confidence: {currentDecision.confidence}%</div>
-                  <p className="text-gray-400 max-w-xl mx-auto">{currentDecision.reasoning}</p>
+          <div className="bg-[#1a1a2e]/80 rounded-xl p-4 border border-[#FFD700]/20">
+            <div className="flex items-center gap-2 mb-2">
+              <Activity className="w-4 h-4 text-[#00ff88]" />
+              <span className="text-xs text-gray-400">Live Price</span>
+            </div>
+            <p className={`font-bold font-mono text-lg transition-colors ${
+              priceDirection === "up" ? "text-[#00ff88]" : priceDirection === "down" ? "text-red-500" : "text-white"
+            }`}>
+              {livePrice !== null ? livePrice.toFixed(5) : "---"}
+            </p>
+          </div>
+
+          <div className="bg-[#1a1a2e]/80 rounded-xl p-4 border border-[#FFD700]/20">
+            <div className="flex items-center gap-2 mb-2">
+              <Eye className="w-4 h-4 text-cyan-400" />
+              <span className="text-xs text-gray-400">Provider</span>
+            </div>
+            <p className="font-bold text-lg text-cyan-400">Twelve Data</p>
+          </div>
+
+          <div className="bg-[#1a1a2e]/80 rounded-xl p-4 border border-[#FFD700]/20">
+            <div className="flex items-center gap-2 mb-2">
+              <Clock className="w-4 h-4 text-[#FFD700]" />
+              <span className="text-xs text-gray-400">Last Update</span>
+            </div>
+            <p className="font-bold text-lg text-white">
+              {lastUpdate ? lastUpdate.toLocaleTimeString("en-US", { hour12: false }) : "--:--:--"}
+            </p>
+          </div>
+
+          <div className="bg-[#1a1a2e]/80 rounded-xl p-4 border border-[#FFD700]/20">
+            <div className="flex items-center gap-2 mb-2">
+              <Clock className="w-4 h-4 text-orange-400" />
+              <span className="text-xs text-gray-400">Candle Close In</span>
+            </div>
+            <p className="font-bold text-lg text-orange-400 font-mono">
+              {String(Math.floor(countdown / 60)).padStart(2, "0")}:{String(countdown % 60).padStart(2, "0")}
+            </p>
+          </div>
+
+          <div className="bg-[#1a1a2e]/80 rounded-xl p-4 border border-[#FFD700]/20">
+            <div className="flex items-center gap-2 mb-2">
+              <Wifi className="w-4 h-4 text-cyan-400" />
+              <span className="text-xs text-gray-400">WebSocket</span>
+            </div>
+            <p className={`font-bold text-lg ${wsStatus === "connected" ? "text-[#00ff88]" : wsStatus === "error" ? "text-red-500" : "text-yellow-500"}`}>
+              {wsStatus.toUpperCase()}
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          {/* Decision panel */}
+          <div className="lg:col-span-1">
+            <div className={`bg-[#1a1a2e]/80 backdrop-blur-sm rounded-2xl border-2 p-6 ${
+              connectionStatus === "error" ? "border-red-500/60" : decisionConfig.border
+            }`}>
+              <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center gap-2">
+                  <Target className="w-5 h-5 text-[#FFD700]" />
+                  <h2 className="text-lg font-bold text-[#FFD700]">AI Signal</h2>
+                </div>
+                <span className={`text-xs px-2 py-1 rounded-full border ${
+                  analysisStatus === "analyzing"
+                    ? "border-cyan-400/50 text-cyan-400"
+                    : "border-gray-600 text-gray-400"
+                }`}>
+                  {analysisStatus === "analyzing" ? "ANALYZING" : "MONITORING"}
+                </span>
+              </div>
+
+              {connectionStatus === "error" ? (
+                <div className="text-center py-10">
+                  <WifiOff className="w-16 h-16 mx-auto mb-4 text-red-500 opacity-50" />
+                  <p className="text-red-400 font-bold text-lg">DATA CONNECTION ERROR</p>
+                  <p className="text-gray-400 text-sm mt-2">No signals while market data is unavailable.</p>
                 </div>
               ) : (
-                <div className="text-gray-500 py-8">
-                  <Monitor className="w-20 h-20 mx-auto mb-4 opacity-30" />
-                  <p className="text-xl">Click "START SCREEN SHARE" to begin visual analysis</p>
-                  <p className="text-sm mt-2">The AI will monitor your screen for candle patterns</p>
+                <div className="text-center">
+                  <div className={`inline-flex items-center gap-3 px-6 py-4 rounded-xl ${decisionConfig.bg} border ${decisionConfig.border}`}>
+                    <DecisionIcon className={`w-8 h-8 ${decisionConfig.text}`} />
+                    <span className={`text-3xl font-bold ${decisionConfig.text}`}>{decisionConfig.label}</span>
+                  </div>
+
+                  {engineSignal ? (
+                    <div className="mt-4 space-y-2">
+                      <p className="text-2xl font-mono font-bold text-white">
+                        Confidence: {engineSignal.confidence}%
+                      </p>
+                      <p className="text-xs text-gray-400">
+                        Analyzed candle: {new Date((engineSignal.candleTime - 60) * 1000).toLocaleTimeString("en-US", { hour12: false })} → {new Date(engineSignal.candleTime * 1000).toLocaleTimeString("en-US", { hour12: false })}
+                      </p>
+                      <div className="bg-[#0d0d1a] rounded-xl p-3 mt-3 text-left">
+                        <p className="text-xs text-gray-400 mb-2 font-bold uppercase tracking-wide">Why this signal</p>
+                        <ul className="space-y-1">
+                          {engineSignal.reasons.slice(0, 6).map((reason, i) => (
+                            <li key={i} className="text-xs text-gray-300 flex items-start gap-2">
+                              <span className="text-[#FFD700] mt-0.5">›</span>
+                              {reason}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-gray-500 text-sm mt-4">
+                      Waiting for the next 1-minute candle to close...
+                    </p>
+                  )}
                 </div>
               )}
             </div>
 
-            {/* Analysis Details */}
-            {currentDecision && (
-              <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
-                <div className="bg-[#0d0d1a] rounded-xl p-4 border border-[#FFD700]/20">
-                  <div className="text-xs text-gray-500 mb-1">Candle Count</div>
-                  <div className="text-lg font-bold text-[#FFD700]">{currentDecision.candleCount}</div>
+            {/* Indicator snapshot */}
+            <div className="bg-[#1a1a2e]/80 rounded-2xl border border-[#FFD700]/20 p-6 mt-6">
+              <div className="flex items-center gap-2 mb-4">
+                <Activity className="w-5 h-5 text-[#FFD700]" />
+                <h3 className="font-bold text-[#FFD700]">Indicators (last closed candle)</h3>
+              </div>
+              {indicatorRows.length > 0 ? (
+                <div className="space-y-2">
+                  {indicatorRows.map((row) => (
+                    <div key={row.name} className="flex justify-between text-sm">
+                      <span className="text-gray-400">{row.name}</span>
+                      <span className="font-mono text-white">
+                        {row.name.startsWith("RSI") ? row.value.toFixed(1) : row.value.toFixed(5)}
+                      </span>
+                    </div>
+                  ))}
+                  {engineSignal && (
+                    <>
+                      <div className="flex justify-between text-sm pt-2 border-t border-white/10">
+                        <span className="text-gray-400">Trend</span>
+                        <span className={`font-bold ${
+                          engineSignal.snapshot.trend === "BULLISH" ? "text-[#00ff88]" : engineSignal.snapshot.trend === "BEARISH" ? "text-red-500" : "text-yellow-500"
+                        }`}>
+                          {engineSignal.snapshot.trend}
+                        </span>
+                      </div>
+                      <div className="flex justify-between text-sm">
+                        <span className="text-gray-400">Body / Wicks</span>
+                        <span className="font-mono text-white text-xs">
+                          {engineSignal.snapshot.bodyPercent.toFixed(0)}% / {engineSignal.snapshot.upperWickPercent.toFixed(0)}% / {engineSignal.snapshot.lowerWickPercent.toFixed(0)}%
+                        </span>
+                      </div>
+                      {(engineSignal.snapshot.breakout || engineSignal.snapshot.reversal) && (
+                        <div className="flex justify-between text-sm">
+                          <span className="text-gray-400">Event</span>
+                          <span className="text-cyan-400 text-xs font-bold">
+                            {engineSignal.snapshot.breakout ? `BREAKOUT ${engineSignal.snapshot.breakout}` : `REVERSAL ${engineSignal.snapshot.reversal}`}
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
-                <div className="bg-[#0d0d1a] rounded-xl p-4 border border-[#00ff88]/20">
-                  <div className="text-xs text-gray-500 mb-1">GREEN Candles</div>
-                  <div className="text-lg font-bold text-[#00ff88]">{currentDecision.greenCandles}</div>
+              ) : (
+                <p className="text-gray-500 text-sm">Waiting for first analysis...</p>
+              )}
+            </div>
+          </div>
+
+          {/* Chart + memory */}
+          <div className="lg:col-span-2 space-y-6">
+            <div className="bg-[#1a1a2e]/80 backdrop-blur-sm rounded-2xl border border-[#FFD700]/20 p-6">
+              <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center gap-2">
+                  <BarChart3 className="w-5 h-5 text-[#FFD700]" />
+                  <h2 className="text-lg font-bold text-[#FFD700]">1-Minute Live Chart</h2>
                 </div>
-                <div className="bg-[#0d0d1a] rounded-xl p-4 border border-red-500/20">
-                  <div className="text-xs text-gray-500 mb-1">RED Candles</div>
-                  <div className="text-lg font-bold text-red-500">{currentDecision.redCandles}</div>
-                </div>
-                <div className="bg-[#0d0d1a] rounded-xl p-4 border border-cyan-500/20">
-                  <div className="text-xs text-gray-500 mb-1">Trend</div>
-                  <div
-                    className={`text-lg font-bold ${
-                      currentDecision.trendDirection === "BULLISH"
-                        ? "text-[#00ff88]"
-                        : currentDecision.trendDirection === "BEARISH"
-                        ? "text-red-500"
-                        : "text-yellow-500"
-                    }`}
+                <div className="flex items-center gap-3">
+                  {lastCandleCloseAt && (
+                    <span className="text-xs text-gray-400">
+                      Last close: {new Date(lastCandleCloseAt * 1000).toLocaleTimeString("en-US", { hour12: false })}
+                    </span>
+                  )}
+                  <button
+                    onClick={loadCandles}
+                    className="px-3 py-1.5 rounded-lg bg-[#FFD700]/10 border border-[#FFD700]/40 text-[#FFD700] hover:bg-[#FFD700]/20 flex items-center gap-2 text-xs"
                   >
-                    {currentDecision.trendDirection}
-                  </div>
-                </div>
-                <div className="bg-[#0d0d1a] rounded-xl p-4 border border-yellow-500/20">
-                  <div className="text-xs text-gray-500 mb-1">Risk Level</div>
-                  <div
-                    className={`text-lg font-bold ${
-                      currentDecision.riskLevel === "LOW"
-                        ? "text-[#00ff88]"
-                        : currentDecision.riskLevel === "MEDIUM"
-                        ? "text-yellow-500"
-                        : "text-red-500"
-                    }`}
-                  >
-                    {currentDecision.riskLevel}
-                  </div>
+                    <RefreshCw className="w-3 h-3" />
+                    Refresh
+                  </button>
                 </div>
               </div>
-            )}
+              <LiveCandleChart candles={candles} />
+              <p className="text-xs text-gray-500 mt-3">{candles.length} real candles loaded</p>
+            </div>
+
+            {/* Legacy AI memory (preserved, read-only) */}
+            <div className="bg-[#1a1a2e]/80 rounded-2xl border border-[#FFD700]/20 p-6">
+              <div className="flex items-center gap-2 mb-4">
+                <Brain className="w-5 h-5 text-[#FFD700]" />
+                <h3 className="font-bold text-[#FFD700]">Pattern Memory (Legacy — Preserved)</h3>
+                <Database className="w-4 h-4 text-cyan-400 ml-auto" />
+              </div>
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+                <div className="bg-[#0d0d1a] rounded-xl p-3 border border-[#FFD700]/20">
+                  <div className="text-xs text-gray-400">Total</div>
+                  <div className="text-xl font-bold text-[#FFD700]">{learningStats?.totalPatterns || 0}</div>
+                </div>
+                <div className="bg-[#0d0d1a] rounded-xl p-3 border border-[#00ff88]/20">
+                  <div className="text-xs text-gray-400">WIN</div>
+                  <div className="text-xl font-bold text-[#00ff88]">{learningStats?.winPatterns || 0}</div>
+                </div>
+                <div className="bg-[#0d0d1a] rounded-xl p-3 border border-red-500/20">
+                  <div className="text-xs text-gray-400">LOSS</div>
+                  <div className="text-xl font-bold text-red-500">{learningStats?.lossPatterns || 0}</div>
+                </div>
+                <div className="bg-[#0d0d1a] rounded-xl p-3 border border-yellow-500/20">
+                  <div className="text-xs text-gray-400">WAIT</div>
+                  <div className="text-xl font-bold text-yellow-500">{learningStats?.waitPatterns || 0}</div>
+                </div>
+                <div className="bg-[#0d0d1a] rounded-xl p-3 border border-cyan-500/20">
+                  <div className="text-xs text-gray-400">Avg Conf</div>
+                  <div className="text-xl font-bold text-cyan-400">{learningStats?.averageConfidence || 0}%</div>
+                </div>
+              </div>
+
+              {topPatterns.length > 0 && (
+                <div className="mt-4 space-y-1.5 max-h-40 overflow-y-auto">
+                  {topPatterns.slice(0, 5).map((p) => (
+                    <div key={p.id} className="flex items-center justify-between bg-[#0d0d1a] rounded-lg px-3 py-2 text-xs">
+                      <span className="text-gray-300">{p.asset} · {p.hash}</span>
+                      <span className={`font-bold ${
+                        p.outcome === "WIN" ? "text-[#00ff88]" : p.outcome === "LOSS" ? "text-red-500" : "text-yellow-500"
+                      }`}>
+                        {p.outcome} {p.confidence}%
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <p className="text-xs text-gray-500 mt-3">
+                Your original pattern library is untouched. The new live engine stores its own state under a separate versioned key.
+              </p>
+            </div>
           </div>
         </div>
 
-        {/* Learning Stats Panel */}
-        <div className="mb-8">
-          <div className="bg-[#1a1a2e]/80 backdrop-blur-sm rounded-2xl border border-[#FFD700]/20 p-6">
-            <div className="flex items-center gap-3 mb-6">
-              <Brain className="w-6 h-6 text-[#FFD700]" />
-              <h2 className="text-xl font-bold text-[#FFD700]">Pattern Learning Status</h2>
-            </div>
-
-            <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
-              <div className="bg-gradient-to-br from-[#FFD700]/20 to-transparent rounded-xl p-4 border border-[#FFD700]/30">
-                <div className="text-xs text-gray-400 mb-1">Total Patterns</div>
-                <div className="text-3xl font-bold text-[#FFD700]">{learningStats?.totalPatterns || 0}</div>
-              </div>
-              <div className="bg-gradient-to-br from-[#00ff88]/20 to-transparent rounded-xl p-4 border border-[#00ff88]/30">
-                <div className="text-xs text-gray-400 mb-1">WIN Patterns</div>
-                <div className="text-3xl font-bold text-[#00ff88]">{learningStats?.winPatterns || 0}</div>
-              </div>
-              <div className="bg-gradient-to-br from-red-500/20 to-transparent rounded-xl p-4 border border-red-500/30">
-                <div className="text-xs text-gray-400 mb-1">LOSS Patterns</div>
-                <div className="text-3xl font-bold text-red-500">{learningStats?.lossPatterns || 0}</div>
-              </div>
-              <div className="bg-gradient-to-br from-yellow-500/20 to-transparent rounded-xl p-4 border border-yellow-500/30">
-                <div className="text-xs text-gray-400 mb-1">WAIT Patterns</div>
-                <div className="text-3xl font-bold text-yellow-500">{learningStats?.waitPatterns || 0}</div>
-              </div>
-              <div className="bg-gradient-to-br from-cyan-500/20 to-transparent rounded-xl p-4 border border-cyan-500/30">
-                <div className="text-xs text-gray-400 mb-1">Avg Confidence</div>
-                <div className="text-3xl font-bold text-cyan-400">{learningStats?.averageConfidence || 0}%</div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Footer Info */}
-        <div className="text-center mt-8">
-          <div className="flex items-center justify-center gap-2 mb-2">
-            <Eye className="w-4 h-4 text-[#FFD700]" />
-            <span className="text-xs text-[#FFD700] font-bold">PURE WEB API - NO PLUGINS</span>
-          </div>
-          <p className="text-xs text-gray-500">navigator.mediaDevices.getDisplayMedia() + Hidden Canvas Analysis</p>
-          <p className="text-xs text-gray-400 mt-1">Passive Screen Observer - No DOM Interaction</p>
+        <div className="text-center mt-8 flex items-center justify-center gap-2">
+          <Zap className="w-4 h-4 text-[#FFD700]" />
+          <span className="text-xs text-gray-500">
+            Real market data from Twelve Data · Signals generated only from closed 1-minute candles
+          </span>
         </div>
       </main>
     </div>

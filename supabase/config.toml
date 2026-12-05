@@ -1,0 +1,7 @@
+functions = ["yoddhax"]
+
+[functions.yoddhax]
+verify_jwt = false
+
+[functions.market-data]
+verify_jwt = false
