@@ -113,9 +113,10 @@ const AUTO_PATTERN_MIN_LENGTH = 2;
 const AUTO_PATTERN_MAX_LENGTH = 4;
 const AUTO_PATTERN_MIN_OCCURRENCES = 2;
 
-const SCAN_INTERVAL_MS = 300;
+const SCAN_INTERVAL_MS = 250;
 const MANUAL_SCAN_ITERATIONS = 15;
-const AUTO_SCAN_MAX_ITERATIONS = 50;
+const AUTO_SCAN_MAX_ITERATIONS = 60;
+const OTC_CANDLE_SECONDS = 60;
 
 const token = (c: Candle) => `${c.color[0]}-${c.shape}`;
 const roundNumber = (p: number) => /(?:000|500)$/.test(p.toFixed(5));
@@ -1008,7 +1009,10 @@ export default function OTCMarketDashboard() {
     }
 
     const total = call + put;
-    let nextSignal: Signal = total < 5 || Math.abs(call - put) < 2 ? "WAIT" : call > put ? "CALL" : "PUT";
+    // On a 1-minute chart, return the stronger directional bias when there is any
+    // usable directional evidence. Keep WAIT for no evidence or an exact tie;
+    // weak directional reads are explicitly labelled LOW CONFIDENCE in status.
+    let nextSignal: Signal = total < 3 || call === put ? "WAIT" : call > put ? "CALL" : "PUT";
     // A confirmed trap is the primary setup. If strong evidence points the other
     // way, stand aside rather than forcing a counter-trap trade.
     if (patterns.trap.detected && patterns.trap.score >= 75) {
@@ -1035,7 +1039,8 @@ export default function OTCMarketDashboard() {
     const reverseText = signalReversed ? " | REVERSED" : "";
     const autoText = patterns.autoPrediction.prediction !== "WAIT" ? ` | AUTO: ${patterns.autoPrediction.prediction}` : "";
     const ruleText = patterns.extractedRule.detected ? ` | IMG-RULE: ${patterns.extractedRule.rule}` : "";
-    setStatus(`OTC trap analysis complete: ${nextSignal} | ${confidence.toFixed(1)}% evidence score | price ${price.toFixed(5)}${patterns.trap.detected ? ` | TRAP ${patterns.trap.score}/100` : ""}${trapText}${autoText}${ruleText}${reverseText}`);
+    const confidenceLabel = nextSignal !== "WAIT" && confidence < 60 ? "LOW CONFIDENCE" : "CONFIDENCE OK";
+    setStatus(`1M OTC analysis complete: ${nextSignal} | ${confidenceLabel} | ${confidence.toFixed(1)}% evidence balance | price ${price.toFixed(5)}${patterns.trap.detected ? ` | TRAP ${patterns.trap.score}/100` : ""}${trapText}${autoText}${ruleText}${reverseText}`);
 
     deepScanActive.current = false;
     setScanning(false);
@@ -1043,7 +1048,7 @@ export default function OTCMarketDashboard() {
 
   // ============================================
   // DYNAMIC CONTINUOUS OTC TRAP SCAN LOOP
-  // Auto mode runs near the candle transition every 120 seconds.
+  // Auto mode runs once per 1-minute candle, near its close.
   // Re-checks OCR, candle shapes, rejection and sweep evidence across frames.
   // ============================================
 
@@ -1078,7 +1083,7 @@ export default function OTCMarketDashboard() {
         );
       }
 
-      // Auto scan stops at 58s (just before candle transition)
+      // Auto scan stops just before the 1-minute candle boundary
       if (!manual) {
         const seconds = new Date().getSeconds();
         if (seconds >= 58) break;
@@ -1091,14 +1096,14 @@ export default function OTCMarketDashboard() {
   };
 
   // ============================================
-  // STRICT 00s–05s ENTRY TIMING
+  // 1-MINUTE CANDLE BOUNDARY ENTRY TIMING (local clock approximation)
   // ============================================
   useEffect(() => {
     const timer = window.setInterval(() => {
       const now = new Date();
       const seconds = now.getSeconds();
       const ms = now.getMilliseconds();
-      setCountdown(Math.ceil(60 - seconds - ms / 1000));
+      setCountdown(Math.ceil(OTC_CANDLE_SECONDS - seconds - ms / 1000));
 
       if (seconds >= 0 && seconds <= 5 && pending.current && lastSignalMinute.current !== now.getMinutes()) {
         lastSignalMinute.current = now.getMinutes();
@@ -1107,8 +1112,10 @@ export default function OTCMarketDashboard() {
         pending.current = null;
       }
 
-      // Run a deep trap scan once every 120 seconds, near the end of a candle.
-      if (active && seconds >= 46 && seconds <= 48 && !deepScanActive.current && now.getTime() - lastAutoScanAt.current >= 120000) {
+      // Run a deep trap scan on every 1-minute candle, starting early enough
+      // to finish before the next boundary. The screen-share timer is not exposed
+      // by every broker, so this uses the local minute as a best-effort fallback.
+      if (active && seconds >= 42 && seconds <= 44 && !deepScanActive.current && now.getTime() - lastAutoScanAt.current >= 55000) {
         lastAutoScanAt.current = now.getTime();
         void runContinuousScan(false);
       }
@@ -1391,7 +1398,7 @@ export default function OTCMarketDashboard() {
             <div className={`${card} p-6`}>
               <div className="flex items-center justify-between mb-4">
                 <span className="px-3 py-1 bg-amber-900/50 text-amber-300 text-xs font-bold rounded">TRADER YODHA X — OTC TRAP-FIRST SIGNAL ENGINE</span>
-                <span className="text-xs text-slate-500 font-mono flex items-center gap-1"><Activity className="w-3 h-3" />2-Minute Deep Trap Scan</span>
+                <span className="text-xs text-slate-500 font-mono flex items-center gap-1"><Activity className="w-3 h-3" />1-Minute Deep Trap Scan</span>
               </div>
               <div className="text-center py-8">
                 <div className={`inline-block px-14 py-6 rounded-2xl text-6xl font-black tracking-widest border-4 ${signal === "CALL" ? "bg-emerald-500/10 border-emerald-400 text-emerald-400" : signal === "PUT" ? "bg-red-500/10 border-red-400 text-red-400" : "bg-slate-800 border-slate-700 text-slate-600"}`}>
