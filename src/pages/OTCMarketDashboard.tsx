@@ -8,7 +8,6 @@ import { Loader2, AlertTriangle, TrendingUp, TrendingDown, Shield, Zap, Activity
 
 type Color = "GREEN" | "RED" | "NEUTRAL";
 type Signal = "WAIT" | "CALL" | "PUT";
-type Structure = "HH" | "HL" | "LH" | "LL";
 type Outcome = "WIN" | "LOSS";
 
 type Candle = {
@@ -40,22 +39,12 @@ type AutoPattern = {
 type Brain = {
   memories: Memory[];
   trades: Array<{ pattern: string; result: Outcome; price: number }>;
-  zigzag: Array<{ price: number; type: "HIGH" | "LOW"; occurrences: number }>;
-  structure: Array<{ label: Structure; y: number; candleId: number }>;
   autoPatterns: AutoPattern[];
   extractedRules: ExtractedRule[];
   winRate: number;
 };
 
 type Indicators = { rsi14: number | null };
-
-type ZigZagPoint = {
-  index: number;
-  y: number;
-  type: "HIGH" | "LOW";
-  candleId: number;
-  label: Structure;
-};
 
 type SNRLevel = {
   y: number;
@@ -67,7 +56,7 @@ type SNRLevel = {
 
 type PatternFlags = {
   sequential7: { detected: boolean; prediction: Signal; confidence: number };
-  breakdown: { detected: boolean; level: string };
+  breakdown: { detected: boolean; direction: "CALL" | "PUT"; level: string };
   wickRejection: { detected: boolean; direction: "CALL" | "PUT"; count: number };
   confluence: { score: number; points: string[] };
   trap: { detected: boolean; type: string; direction: "CALL" | "PUT"; score: number; confirmations: string[] };
@@ -113,18 +102,12 @@ const STORE = "TRADER_YODHA_X_AI_BRAIN";
 const KEY = "TRADER_YODHA_X_AI_BRAIN_STATE";
 const MAX_CANDLES = 120;
 
-const ZIGZAG_DEVIATION = 5;
-const ZIGZAG_DEPTH = 1;
-const ZIGZAG_BACKSTEP = 3;
-
 const WICK_REJECTION_RATIO = 1.5;
 const WICK_REJECTION_COUNT = 3;
-const BREAKDOWN_TOLERANCE_PX = 3;
-const CONFLUENCE_PROXIMITY_PX = 8;
 const TRAP_WICK_MULTIPLIER = 2.5;
 const REVERSE_LOSS_STREAK = 2;
 
-const SNR_CLUSTER_PROXIMITY_PX = 8;
+const SNR_CLUSTER_PROXIMITY_PX = 10;
 const SNR_MAX_LEVELS = 8;
 const AUTO_PATTERN_MIN_LENGTH = 2;
 const AUTO_PATTERN_MAX_LENGTH = 4;
@@ -170,141 +153,26 @@ function getIndicators(values: number[]): Indicators {
 }
 
 // ============================================
-// FULL ZIGZAG ENGINE (Deviation=5, Depth=1, Backstep=3)
+// SECONDARY CANDLE-CLUSTER SUPPORT & RESISTANCE
+// ============================================
+// Repeated candle extremes form optional context levels
 // ============================================
 
-function calculateZigZag(
-  candles: Candle[],
-  deviation: number,
-  depth: number,
-  backstep: number,
-): ZigZagPoint[] {
-  if (candles.length < depth * 2 + 1) return [];
-
-  type RawPivot = { index: number; y: number; type: "HIGH" | "LOW" };
-  const rawPivots: RawPivot[] = [];
-
-  for (let i = depth; i < candles.length - depth; i++) {
-    let isHigh = true;
-    for (let j = i - depth; j <= i + depth; j++) {
-      if (j === i) continue;
-      if (candles[j].top < candles[i].top) { isHigh = false; break; }
-    }
-    if (isHigh) rawPivots.push({ index: i, y: candles[i].top, type: "HIGH" });
-
-    let isLow = true;
-    for (let j = i - depth; j <= i + depth; j++) {
-      if (j === i) continue;
-      if (candles[j].bottom > candles[i].bottom) { isLow = false; break; }
-    }
-    if (isLow) rawPivots.push({ index: i, y: candles[i].bottom, type: "LOW" });
-  }
-
-  rawPivots.sort((a, b) => a.index - b.index);
-
-  const confirmed: RawPivot[] = [];
-  for (const pivot of rawPivots) {
-    const last = confirmed[confirmed.length - 1];
-    if (!last) { confirmed.push(pivot); continue; }
-    if (pivot.type === last.type) {
-      if (pivot.type === "HIGH" && pivot.y < last.y) confirmed[confirmed.length - 1] = pivot;
-      else if (pivot.type === "LOW" && pivot.y > last.y) confirmed[confirmed.length - 1] = pivot;
-      continue;
-    }
-    if (Math.abs(pivot.y - last.y) < deviation) continue;
-    const lastSameType = [...confirmed].reverse().find((p) => p.type === pivot.type);
-    if (lastSameType && pivot.index - lastSameType.index < backstep) continue;
-    confirmed.push(pivot);
-  }
-
-  const result: ZigZagPoint[] = [];
-  let prevHigh: RawPivot | null = null;
-  let prevLow: RawPivot | null = null;
-
-  for (const pivot of confirmed) {
-    let label: Structure;
-    if (pivot.type === "HIGH") {
-      label = !prevHigh || pivot.y < prevHigh.y ? "HH" : "LH";
-      prevHigh = pivot;
-    } else {
-      label = !prevLow || pivot.y < prevLow.y ? "HL" : "LL";
-      prevLow = pivot;
-    }
-    result.push({ index: pivot.index, y: pivot.y, type: pivot.type, candleId: candles[pivot.index].id, label });
-  }
-
-  return result;
-}
-
-// ============================================
-// AUTO HORIZONTAL SUPPORT & RESISTANCE LEVELS
-// Groups ZigZag pivots into clusters and adds round number SNR
-// ============================================
-
-function calculateSNRLevels(
-  zigzag: ZigZagPoint[],
-  candles: Candle[],
-  prices: number[],
-): SNRLevel[] {
-  const levels: SNRLevel[] = [];
-
-  // Cluster HIGH pivots → resistance levels
-  const highClusters: { y: number; touches: number }[] = [];
-  for (const p of zigzag.filter((z) => z.type === "HIGH")) {
-    const cluster = highClusters.find((c) => Math.abs(c.y - p.y) < SNR_CLUSTER_PROXIMITY_PX);
-    if (cluster) {
-      cluster.y = (cluster.y * cluster.touches + p.y) / (cluster.touches + 1);
-      cluster.touches++;
-    } else {
-      highClusters.push({ y: p.y, touches: 1 });
+function calculateSNRLevels(candles: Candle[]): SNRLevel[] {
+  // Context only: repeated candle extremes are clustered. These levels never
+  // create a trade by themselves because screen pixels are not calibrated OHLC.
+  const clusters: Array<{ y: number; type: "SUPPORT" | "RESISTANCE"; touches: number }> = [];
+  const recent = candles.slice(-40);
+  for (const c of recent) {
+    for (const point of [{ y: c.top, type: "RESISTANCE" as const }, { y: c.bottom, type: "SUPPORT" as const }]) {
+      const match = clusters.find(v => v.type === point.type && Math.abs(v.y - point.y) <= SNR_CLUSTER_PROXIMITY_PX);
+      if (match) { match.y = (match.y * match.touches + point.y) / (match.touches + 1); match.touches++; }
+      else clusters.push({ ...point, touches: 1 });
     }
   }
-
-  // Cluster LOW pivots → support levels
-  const lowClusters: { y: number; touches: number }[] = [];
-  for (const p of zigzag.filter((z) => z.type === "LOW")) {
-    const cluster = lowClusters.find((c) => Math.abs(c.y - p.y) < SNR_CLUSTER_PROXIMITY_PX);
-    if (cluster) {
-      cluster.y = (cluster.y * cluster.touches + p.y) / (cluster.touches + 1);
-      cluster.touches++;
-    } else {
-      lowClusters.push({ y: p.y, touches: 1 });
-    }
-  }
-
-  for (const c of highClusters) {
-    levels.push({ y: Math.round(c.y), type: "RESISTANCE", touches: c.touches, price: null, label: `R (${c.touches}x)` });
-  }
-  for (const c of lowClusters) {
-    levels.push({ y: Math.round(c.y), type: "SUPPORT", touches: c.touches, price: null, label: `S (${c.touches}x)` });
-  }
-
-  // Add round number SNR levels using price-to-Y estimation
-  if (prices.length >= 2 && candles.length >= 2) {
-    const minPrice = Math.min(...prices);
-    const maxPrice = Math.max(...prices);
-    const priceRange = maxPrice - minPrice;
-    if (priceRange > 0) {
-      const minTop = Math.min(...candles.map((c) => c.top));
-      const maxBottom = Math.max(...candles.map((c) => c.bottom));
-      const yRange = maxBottom - minTop;
-      if (yRange > 0) {
-        const pricePerPixel = priceRange / yRange;
-        const currentPrice = prices[prices.length - 1];
-        const latestCandle = candles[candles.length - 1];
-        const roundBase = Math.round(currentPrice / 0.001) * 0.001;
-        for (const target of [roundBase - 0.001, roundBase, roundBase + 0.001, roundBase - 0.0005, roundBase + 0.0005]) {
-          if (target <= 0) continue;
-          const y = Math.round(latestCandle.closeY - (target - currentPrice) / pricePerPixel);
-          if (y >= -20 && y <= yRange + minTop + 20 && !levels.some((l) => Math.abs(l.y - y) < SNR_CLUSTER_PROXIMITY_PX)) {
-            levels.push({ y, type: target > currentPrice ? "RESISTANCE" : "SUPPORT", touches: 1, price: target, label: `Round ${target.toFixed(5)}` });
-          }
-        }
-      }
-    }
-  }
-
-  return levels.sort((a, b) => b.touches - a.touches).slice(0, SNR_MAX_LEVELS);
+  return clusters.filter(v => v.touches >= 2)
+    .sort((a,b) => b.touches-a.touches).slice(0, SNR_MAX_LEVELS)
+    .map(v => ({ y: Math.round(v.y), type: v.type, touches: v.touches, price: null, label: `${v.type === "SUPPORT" ? "S" : "R"} (${v.touches}x)` }));
 }
 
 // ============================================
@@ -354,117 +222,112 @@ function getAutoPrediction(candles: Candle[], brain: Brain): { prediction: Signa
 function detectSequential7(candles: Candle[], brain: Brain): { detected: boolean; prediction: Signal; confidence: number } {
   if (candles.length < 7) return { detected: false, prediction: "WAIT", confidence: 0 };
   const seq = candles.slice(-7);
-  if (seq[0].color !== "RED" || seq[1].color !== "GREEN") return { detected: false, prediction: "WAIT", confidence: 0 };
-  const key = seq.slice(0, 6).map(token).join(">");
-  const memory = brain.memories.find((m) => m.key === key);
-  if (memory && memory.occurrences >= 2) {
+  const prior = seq.slice(0, 6);
+  const latest = seq[6];
+  const key = prior.map(token).join(">");
+  const memory = brain.memories.find(m => m.key === key);
+  // Historical outcomes take precedence only after repeat observations.
+  if (memory && memory.occurrences >= 3 && memory.confidence >= 58) {
     const prediction: Signal = memory.green > memory.red ? "CALL" : memory.red > memory.green ? "PUT" : "WAIT";
-    return { detected: true, prediction, confidence: memory.confidence };
+    if (prediction !== "WAIT") return { detected: true, prediction, confidence: memory.confidence };
   }
-  const greens = seq.filter((c) => c.color === "GREEN").length;
-  const reds = seq.filter((c) => c.color === "RED").length;
-  if (greens > reds) return { detected: true, prediction: "CALL", confidence: 55 };
-  if (reds > greens) return { detected: true, prediction: "PUT", confidence: 55 };
-  return { detected: true, prediction: "WAIT", confidence: 0 };
+  // Contrarian bias is only allowed when a directional run is followed by
+  // an opposite close or a meaningful wick rejection. A run alone is not a trap.
+  const greens = prior.filter(c => c.color === "GREEN").length;
+  const reds = prior.filter(c => c.color === "RED").length;
+  if (greens >= 4 && (latest.color === "RED" || latest.upperRatio >= 1.4))
+    return { detected: true, prediction: "PUT", confidence: 62 };
+  if (reds >= 4 && (latest.color === "GREEN" || latest.lowerRatio >= 1.4))
+    return { detected: true, prediction: "CALL", confidence: 62 };
+  return { detected: false, prediction: "WAIT", confidence: 0 };
 }
 
-function detectBreakdown(candles: Candle[], zigzag: ZigZagPoint[]): { detected: boolean; level: string } {
-  if (candles.length < 2) return { detected: false, level: "" };
-  const last2 = candles.slice(-2);
-  if (last2[0].color !== "RED" || last2[1].color !== "RED") return { detected: false, level: "" };
-  const lastLow = [...zigzag].reverse().find((p) => p.type === "LOW");
-  if (!lastLow) return { detected: false, level: "" };
-  if (last2[1].bottom > lastLow.y + BREAKDOWN_TOLERANCE_PX) return { detected: true, level: `Support broken @ pivot #${lastLow.candleId}` };
-  return { detected: false, level: "" };
+function detectBreakdown(candles: Candle[]): { detected: boolean; direction: "CALL" | "PUT"; level: string } {
+  if (candles.length < 4) return { detected: false, direction: "CALL", level: "" };
+  const last = candles.slice(-4);
+  const prior = last.slice(0, 3);
+  const runDown = prior.filter(c => c.color === "RED").length >= 2;
+  const runUp = prior.filter(c => c.color === "GREEN").length >= 2;
+  const latest = last[3];
+  if (runDown && latest.color === "GREEN" && latest.lowerRatio >= 1.2)
+    return { detected: true, direction: "CALL", level: "Down-move rejection / possible bear-trap reversal" };
+  if (runUp && latest.color === "RED" && latest.upperRatio >= 1.2)
+    return { detected: true, direction: "PUT", level: "Up-move rejection / possible bull-trap reversal" };
+  return { detected: false, direction: "CALL", level: "" };
 }
 
 function detectWickRejection(candles: Candle[]): { detected: boolean; direction: "CALL" | "PUT"; count: number } {
   if (candles.length < WICK_REJECTION_COUNT) return { detected: false, direction: "CALL", count: 0 };
-  const last3 = candles.slice(-WICK_REJECTION_COUNT);
-  const allUpperReject = last3.every((c) => c.upperRatio > WICK_REJECTION_RATIO && c.upper > c.body * WICK_REJECTION_RATIO);
-  if (allUpperReject) return { detected: true, direction: "PUT", count: WICK_REJECTION_COUNT };
-  const allLowerReject = last3.every((c) => c.lowerRatio > WICK_REJECTION_RATIO && c.lower > c.body * WICK_REJECTION_RATIO);
-  if (allLowerReject) return { detected: true, direction: "CALL", count: WICK_REJECTION_COUNT };
+  const recent = candles.slice(-WICK_REJECTION_COUNT);
+  const upper = recent.every(c => c.upperRatio >= WICK_REJECTION_RATIO && c.upper > c.body * WICK_REJECTION_RATIO);
+  if (upper) return { detected: true, direction: "PUT", count: WICK_REJECTION_COUNT };
+  const lower = recent.every(c => c.lowerRatio >= WICK_REJECTION_RATIO && c.lower > c.body * WICK_REJECTION_RATIO);
+  if (lower) return { detected: true, direction: "CALL", count: WICK_REJECTION_COUNT };
   return { detected: false, direction: "CALL", count: 0 };
 }
 
-function detectConfluence(candles: Candle[], zigzag: ZigZagPoint[], price: number | null, isRound: boolean, brain: Brain): { score: number; points: string[] } {
+function detectConfluence(candles: Candle[], price: number | null, isRound: boolean): { score: number; points: string[] } {
   const latest = candles.at(-1);
   if (!latest) return { score: 0, points: [] };
-  let score = 0;
   const points: string[] = [];
-  if (isRound && price) { score++; points.push("Round Number SNR"); }
-  const nearHigh = zigzag.some((p) => p.type === "HIGH" && Math.abs(p.y - latest.top) < CONFLUENCE_PROXIMITY_PX);
-  const nearLow = zigzag.some((p) => p.type === "LOW" && Math.abs(p.y - latest.bottom) < CONFLUENCE_PROXIMITY_PX);
-  if (nearHigh || nearLow) { score++; points.push("ZigZag Swing Level"); }
-  if (price) {
-    const nearSNR = brain.zigzag.some((z) => Math.abs(z.price - price) < 0.0003);
-    if (nearSNR) { score++; points.push("Historical SNR"); }
-  }
-  if (zigzag.length >= 2) {
-    const lastPivot = zigzag[zigzag.length - 1];
-    const sameLevel = zigzag.filter((p) => p.type === lastPivot.type && Math.abs(p.y - lastPivot.y) < 10);
-    if (sameLevel.length >= 2) { score++; points.push("Multi-touch Level"); }
-  }
-  return { score, points };
+  if (isRound && price) points.push("OCR round-number context");
+  const prior = candles.slice(-12, -1);
+  const nearTop = prior.filter(c => Math.abs(c.top - latest.top) <= SNR_CLUSTER_PROXIMITY_PX).length;
+  const nearBottom = prior.filter(c => Math.abs(c.bottom - latest.bottom) <= SNR_CLUSTER_PROXIMITY_PX).length;
+  if (nearTop >= 2) points.push("Repeated upper-area reaction (secondary S/R)");
+  if (nearBottom >= 2) points.push("Repeated lower-area reaction (secondary S/R)");
+  return { score: points.length, points };
 }
 
 // ============================================
 // HUMAN-BRAIN OTC TRAP DETECTION
 // ============================================
 
-function detectTraps(candles: Candle[], zigzag: ZigZagPoint[]): { detected: boolean; type: string; direction: "CALL" | "PUT"; score: number; confirmations: string[] } {
-  const noTrap = { detected: false, type: "", direction: "CALL" as const, score: 0, confirmations: [] as string[] };
-  if (candles.length < 5 || zigzag.length < 2) return noTrap;
-
+function detectTraps(candles: Candle[]): { detected: boolean; type: string; direction: "CALL" | "PUT"; score: number; confirmations: string[] } {
+  const none = { detected: false, type: "", direction: "CALL" as const, score: 0, confirmations: [] as string[] };
+  if (candles.length < 5) return none;
   const latest = candles.at(-1)!;
-  const previous = candles.slice(-4, -1);
-  const recentHighs = zigzag.filter((p) => p.type === "HIGH").slice(-3);
-  const recentLows = zigzag.filter((p) => p.type === "LOW").slice(-3);
-  const priorGreens = previous.filter((c) => c.color === "GREEN").length;
-  const priorReds = previous.filter((c) => c.color === "RED").length;
+  const prior = candles.slice(-9, -1);
+  const recentHigh = Math.min(...prior.map(c => c.top)); // screen Y decreases upward
+  const recentLow = Math.max(...prior.map(c => c.bottom));
+  const avgBody = prior.reduce((sum,c) => sum + c.body, 0) / Math.max(1, prior.length);
+  const greenRun = prior.slice(-4).filter(c => c.color === "GREEN").length;
+  const redRun = prior.slice(-4).filter(c => c.color === "RED").length;
+  const range = Math.max(1, latest.bottom - latest.top);
+  const bodyPct = latest.body / range;
+  const upperPct = latest.upper / range;
+  const lowerPct = latest.lower / range;
 
-  // A valid trap needs a sweep beyond a prior swing and a close back inside it.
-  for (const high of recentHighs) {
-    const swept = latest.top < high.y - BREAKDOWN_TOLERANCE_PX;
-    const closedBackInside = latest.closeY > high.y + BREAKDOWN_TOLERANCE_PX;
-    if (!swept || !closedBackInside) continue;
-    const confirmations: string[] = ["Resistance high swept", "Price closed back below resistance"];
-    let score = 55;
-    if (latest.color === "RED") { score += 15; confirmations.push("Bearish rejection candle"); }
-    if (latest.upperRatio >= 1.2) { score += 10; confirmations.push("Upper-wick rejection"); }
-    if (priorGreens >= 2) { score += 10; confirmations.push("Prior upward crowd-attraction move"); }
-    if (latest.body > 2 && latest.closeY > latest.bodyTop) { score += 5; confirmations.push("Close held inside the level"); }
-    if (score >= 65) return { detected: true, type: "Bull Trap / Failed Breakout Above Resistance", direction: "PUT", score: Math.min(score, 95), confirmations };
+  // Failed breakout: wick moves above the recent high, body/close returns below it.
+  if (latest.top < recentHigh - 2 && latest.bodyTop > recentHigh) {
+    const confirmations = ["Latest candle pushed above the recent candle-high zone", "Candle body returned below the swept zone"];
+    let score = 58;
+    if (latest.color === "RED") { score += 12; confirmations.push("Bearish close after sweep"); }
+    if (latest.upper > Math.max(2, latest.body * 1.4)) { score += 12; confirmations.push("Large upper rejection wick"); }
+    if (greenRun >= 2) { score += 8; confirmations.push("Prior upward candle run"); }
+    if (latest.body < avgBody * 0.9) { score += 5; confirmations.push("Weak body relative to recent candles"); }
+    if (score >= 68) return { detected: true, type: "Possible Bull Trap / Failed Upside Break", direction: "PUT", score: Math.min(92, score), confirmations };
   }
 
-  for (const low of recentLows) {
-    const swept = latest.bottom > low.y + BREAKDOWN_TOLERANCE_PX;
-    const closedBackInside = latest.closeY < low.y - BREAKDOWN_TOLERANCE_PX;
-    if (!swept || !closedBackInside) continue;
-    const confirmations: string[] = ["Support low swept", "Price closed back above support"];
-    let score = 55;
-    if (latest.color === "GREEN") { score += 15; confirmations.push("Bullish rejection candle"); }
-    if (latest.lowerRatio >= 1.2) { score += 10; confirmations.push("Lower-wick rejection"); }
-    if (priorReds >= 2) { score += 10; confirmations.push("Prior downward crowd-attraction move"); }
-    if (latest.body > 2 && latest.closeY < latest.bodyBottom) { score += 5; confirmations.push("Close held inside the level"); }
-    if (score >= 65) return { detected: true, type: "Bear Trap / Failed Breakdown Below Support", direction: "CALL", score: Math.min(score, 95), confirmations };
+  // Failed breakdown: wick moves below recent lows, body returns above the zone.
+  if (latest.bottom > recentLow + 2 && latest.bodyBottom < recentLow) {
+    const confirmations = ["Latest candle pushed below the recent candle-low zone", "Candle body returned above the swept zone"];
+    let score = 58;
+    if (latest.color === "GREEN") { score += 12; confirmations.push("Bullish close after sweep"); }
+    if (latest.lower > Math.max(2, latest.body * 1.4)) { score += 12; confirmations.push("Large lower rejection wick"); }
+    if (redRun >= 2) { score += 8; confirmations.push("Prior downward candle run"); }
+    if (latest.body < avgBody * 0.9) { score += 5; confirmations.push("Weak body relative to recent candles"); }
+    if (score >= 68) return { detected: true, type: "Possible Bear Trap / Failed Downside Break", direction: "CALL", score: Math.min(92, score), confirmations };
   }
 
-  // Exhaustion is a secondary setup: require a directional run plus a clear opposite candle.
+  // Exhaustion reversal is weaker than a sweep and needs both a run and rejection.
   const last4 = candles.slice(-4);
-  if (last4.length === 4) {
-    const first3 = last4.slice(0, 3);
-    const allGreen = first3.every((c) => c.color === "GREEN");
-    const allRed = first3.every((c) => c.color === "RED");
-    if (allGreen && latest.color === "RED" && latest.upper > latest.body * TRAP_WICK_MULTIPLIER) {
-      return { detected: true, type: "Bullish Exhaustion / Possible Bull Trap", direction: "PUT", score: 68, confirmations: ["Three-candle upward run", "Opposite red candle", "Large upper wick"] };
-    }
-    if (allRed && latest.color === "GREEN" && latest.lower > latest.body * TRAP_WICK_MULTIPLIER) {
-      return { detected: true, type: "Bearish Exhaustion / Possible Bear Trap", direction: "CALL", score: 68, confirmations: ["Three-candle downward run", "Opposite green candle", "Large lower wick"] };
-    }
-  }
-  return noTrap;
+  const first3 = last4.slice(0,3);
+  if (first3.length === 3 && first3.every(c => c.color === "GREEN") && latest.color === "RED" && upperPct >= 0.38 && latest.upper > latest.body * TRAP_WICK_MULTIPLIER && bodyPct < 0.55)
+    return { detected: true, type: "Possible upside exhaustion (not a confirmed liquidity trap)", direction: "PUT", score: 68, confirmations: ["Three prior green candles", "Opposite red candle", "Upper wick is large relative to full range", "Small/medium rejection body"] };
+  if (first3.length === 3 && first3.every(c => c.color === "RED") && latest.color === "GREEN" && lowerPct >= 0.38 && latest.lower > latest.body * TRAP_WICK_MULTIPLIER && bodyPct < 0.55)
+    return { detected: true, type: "Possible downside exhaustion (not a confirmed liquidity trap)", direction: "CALL", score: 68, confirmations: ["Three prior red candles", "Opposite green candle", "Lower wick is large relative to full range", "Small/medium rejection body"] };
+  return none;
 }
 
 // ============================================
@@ -646,7 +509,7 @@ const SEED_RULES: ExtractedRule[] = [
 ];
 
 // Match live candles against extracted image rules
-function detectExtractedRules(candles: Candle[], zigzag: ZigZagPoint[], rules: ExtractedRule[]): { detected: boolean; rule: string; direction: "CALL" | "PUT"; confidence: number } {
+function detectExtractedRules(candles: Candle[], rules: ExtractedRule[]): { detected: boolean; rule: string; direction: "CALL" | "PUT"; confidence: number } {
   if (candles.length < 3 || rules.length === 0) return { detected: false, rule: "", direction: "CALL", confidence: 0 };
 
   const last3 = candles.slice(-3);
@@ -681,19 +544,14 @@ function detectExtractedRules(candles: Candle[], zigzag: ZigZagPoint[], rules: E
 
     // Level behavior match
     if (rule.levelBehavior !== "NONE") {
-      const recentHighs = zigzag.filter((p) => p.type === "HIGH").slice(-2);
-      const recentLows = zigzag.filter((p) => p.type === "LOW").slice(-2);
       if (rule.levelBehavior === "SR_REJECTION") {
         if (rule.direction === "CALL" && latest.lowerRatio > 1.5) score += 20;
         if (rule.direction === "PUT" && latest.upperRatio > 1.5) score += 20;
       }
       if (rule.levelBehavior === "FAKE_BREAKOUT") {
-        for (const h of recentHighs) {
-          if (latest.top < h.y - 3 && latest.closeY > h.y) { score += 20; break; }
-        }
-        for (const l of recentLows) {
-          if (latest.bottom > l.y + 3 && latest.closeY < l.y) { score += 20; break; }
-        }
+        const priorRange = last3[0];
+        if ((latest.top < priorRange.top - 3 && latest.bodyTop > priorRange.top) ||
+            (latest.bottom > priorRange.bottom + 3 && latest.bodyBottom < priorRange.bottom)) score += 20;
       }
       if (rule.levelBehavior === "EXHAUSTION_SWEEP") {
         const first2 = last3.slice(0, 2);
@@ -749,81 +607,81 @@ function generateVariant(rule: ExtractedRule, liveCandles: Candle[], outcome: Ou
 // ============================================
 
 function detectCandles(data: Uint8ClampedArray, width: number, height: number): Candle[] {
-  const columns = new Uint16Array(width);
-  const green = new Uint16Array(width);
-  const red = new Uint16Array(width);
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const i = (y * width + x) * 4;
-      const isGreen = data[i + 1] > data[i] + 35 && data[i + 1] > data[i + 2] + 25 && data[i + 1] > 80;
-      const isRed = data[i] > data[i + 1] + 35 && data[i] > data[i + 2] + 25 && data[i] > 80;
-      if (isGreen || isRed) { columns[x]++; if (isGreen) green[x]++; else red[x]++; }
+  // HSV-like color classification is less brittle than fixed RGB deltas. It
+  // still depends on chart theme; the ROI must contain candles, not the price scale.
+  const mask = new Uint8Array(width * height);
+  const colHits = new Uint16Array(width);
+  const pixelColor = (i: number): 1 | 2 | 0 => {
+    const r=data[i], g=data[i+1], b=data[i+2];
+    const max=Math.max(r,g,b), min=Math.min(r,g,b), delta=max-min;
+    if (max < 65 || delta < 28) return 0;
+    const sat = max ? delta/max : 0;
+    if (sat < 0.22) return 0;
+    if (g > r*1.12 && g > b*1.05) return 1;
+    if (r > g*1.12 && r > b*1.08) return 2;
+    return 0;
+  };
+  for (let y=0; y<height; y++) for (let x=0; x<width; x++) {
+    const kind=pixelColor((y*width+x)*4);
+    if (kind) { mask[y*width+x]=kind; colHits[x]++; }
+  }
+  // A wick may be only one or two pixels wide. Keep thin columns and bridge
+  // tiny gaps caused by anti-aliasing, but never merge distant candles.
+  const minColumn=Math.max(1, Math.floor(height*0.004));
+  const active=Array.from(colHits, v => v>=minColumn);
+  for (let x=1; x<width-1; x++) if (!active[x] && active[x-1] && active[x+1]) active[x]=true;
+  const groups:Array<[number,number]>=[];
+  let start=-1;
+  for (let x=0; x<=width; x++) {
+    if (x<width && active[x] && start<0) start=x;
+    if ((x===width || !active[x]) && start>=0) {
+      const w=x-start;
+      if (w>=2 && w<=Math.max(18, width*0.035)) groups.push([start,x-1]);
+      start=-1;
     }
   }
-  const groups: Array<[number, number]> = [];
-  // OTC micro-trend: lower threshold to catch rapid spike candles
-  const threshold = Math.max(2, Math.floor(height * 0.012));
-  let start = -1;
-  for (let x = 0; x <= width; x++) {
-    const on = x < width && columns[x] >= threshold;
-    if (on && start < 0) start = x;
-    if (!on && start >= 0) {
-      if (x - start >= 2 && x - start < width * 0.2) groups.push([start, x - 1]);
-      start = -1;
+  const detected:Candle[]=[];
+  for (const [left,right] of groups) {
+    let top=height, bottom=-1, green=0, red=0;
+    const rowHits=new Uint16Array(height);
+    for (let x=left; x<=right; x++) for (let y=0; y<height; y++) {
+      const kind=mask[y*width+x];
+      if (!kind) continue;
+      top=Math.min(top,y); bottom=Math.max(bottom,y); rowHits[y]++;
+      if (kind===1) green++; else red++;
     }
+    if (bottom<=top || top===height) continue;
+    const color:Color=green>red*1.12 ? "GREEN" : red>green*1.12 ? "RED" : "NEUTRAL";
+    if (color==="NEUTRAL") continue;
+    const groupWidth=right-left+1;
+    const bodyThreshold=Math.max(2,Math.ceil(groupWidth*0.5));
+    let bodyTop=-1, bodyBottom=-1;
+    for (let y=top; y<=bottom; y++) if (rowHits[y]>=bodyThreshold) {
+      if (bodyTop<0) bodyTop=y;
+      bodyBottom=y;
+    }
+    // For hollow/outlined candles, row density may be low. Use central dense run
+    // if found, otherwise a conservative body estimate rather than fake OHLC.
+    if (bodyTop<0 || bodyBottom<bodyTop) {
+      const span=bottom-top;
+      bodyTop=top+Math.floor(span*0.25);
+      bodyBottom=bottom-Math.floor(span*0.25);
+    }
+    const body=Math.max(1,bodyBottom-bodyTop);
+    const upper=Math.max(0,bodyTop-top), lower=Math.max(0,bottom-bodyBottom);
+    const total=Math.max(1,bottom-top);
+    const bodyPct=body/total;
+    const shape=bodyPct<0.12 ? "DOJI" : lower>body*1.5 && lower>upper ? "LOWER_REJECTION"
+      : upper>body*1.5 && upper>lower ? "UPPER_REJECTION"
+      : bodyPct>=0.68 ? (color==="GREEN"?"BULL_STRONG":"BEAR_STRONG")
+      : (color==="GREEN"?"SMALL_BULL":"SMALL_BEAR");
+    detected.push({ id:0,x:left,width:groupWidth,top,bottom,bodyTop,bodyBottom,
+      closeY:color==="RED"?bodyBottom:bodyTop,color,body,upper,lower,
+      upperRatio:upper/body,lowerRatio:lower/body,shape,timestamp:Date.now() });
   }
-  return groups
-    .map(([left, right]): Candle => {
-      let top = height; let bottom = 0; let g = 0; let r = 0;
-      for (let x = left; x <= right; x++) {
-        for (let y = 0; y < height; y++) {
-          const i = (y * width + x) * 4;
-          const isGreen = data[i + 1] > data[i] + 35 && data[i + 1] > data[i + 2] + 25 && data[i + 1] > 80;
-          const isRed = data[i] > data[i + 1] + 35 && data[i] > data[i + 2] + 25 && data[i] > 80;
-          if (isGreen || isRed) { top = Math.min(top, y); bottom = Math.max(bottom, y); if (isGreen) g++; else r++; }
-        }
-      }
-      const color: Color = g > r * 1.15 ? "GREEN" : r > g * 1.15 ? "RED" : "NEUTRAL";
-      // Candle bodies are usually much wider than their thin wicks. Find rows
-      // occupied by a dense horizontal run instead of guessing a fixed 18% margin.
-      const rowHits = new Uint16Array(height);
-      for (let x = left; x <= right; x++) {
-        for (let y = top; y <= bottom; y++) {
-          const i = (y * width + x) * 4;
-          const isGreen = data[i + 1] > data[i] + 35 && data[i + 1] > data[i + 2] + 25 && data[i + 1] > 80;
-          const isRed = data[i] > data[i + 1] + 35 && data[i] > data[i + 2] + 25 && data[i] > 80;
-          if (isGreen || isRed) rowHits[y]++;
-        }
-      }
-      const bodyThreshold = Math.max(2, Math.ceil((right - left + 1) * 0.45));
-      let bodyTop = -1;
-      let bodyBottom = -1;
-      for (let y = top; y <= bottom; y++) {
-        if (rowHits[y] >= bodyThreshold) {
-          if (bodyTop < 0) bodyTop = y;
-          bodyBottom = y;
-        }
-      }
-      if (bodyTop < 0 || bodyBottom <= bodyTop) {
-        bodyTop = top + Math.max(1, Math.floor((bottom - top) * 0.18));
-        bodyBottom = bottom - Math.max(1, Math.floor((bottom - top) * 0.18));
-      }
-      const body = Math.max(1, bodyBottom - bodyTop);
-      const upper = Math.max(0, bodyTop - top);
-      const lower = Math.max(0, bottom - bodyBottom);
-      const ratio = body / Math.max(1, bottom - top);
-      const shape = color === "NEUTRAL" ? "INDECISION" : ratio < 0.12 ? "DOJI"
-        : lower > body * 1.5 && lower > upper ? "LOWER_REJECTION"
-        : upper > body * 1.5 && upper > lower ? "UPPER_REJECTION"
-        : ratio >= 0.7 ? (color === "GREEN" ? "BULL_STRONG" : "BEAR_STRONG")
-        : (color === "GREEN" ? "SMALL_BULL" : "SMALL_BEAR");
-      return {
-        id: 0, x: left, width: right - left + 1, top, bottom, bodyTop, bodyBottom,
-        closeY: color === "RED" ? bodyBottom : bodyTop, color, body, upper, lower,
-        upperRatio: upper / body, lowerRatio: lower / body, shape, timestamp: Date.now(),
-      };
-    })
-    .filter((candle) => candle.color !== "NEUTRAL");
+  // Remove narrow fragments nested inside a wider detected body and sort by X.
+  return detected.sort((a,b)=>a.x-b.x).filter((c,i,arr)=>
+    !arr.some((other,j)=>j!==i && other.x<=c.x && other.x+other.width>=c.x+c.width && other.width>c.width+2));
 }
 
 // ============================================
@@ -847,11 +705,11 @@ export default function OTCMarketDashboard() {
   const [extractedRulesList, setExtractedRulesList] = useState<ExtractedRule[]>([]);
   const [analysis, setAnalysis] = useState<{
     candles: Candle[]; price: number; confidence: number; sequence: string[];
-    indicators: Indicators; structure: Structure | null; patterns: PatternFlags;
+    indicators: Indicators; patterns: PatternFlags;
     reversed: boolean; reasons: string[];
   } | null>(null);
   const [stats, setStats] = useState({
-    candles: 0, memories: 0, trades: 0, zigzag: 0, structure: 0, winRate: 0, autoPatterns: 0, extractedRules: 0,
+    candles: 0, memories: 0, trades: 0, winRate: 0, autoPatterns: 0, extractedRules: 0,
   });
   const [roi, setRoi] = useState({ x: 100, y: 50, width: 500, height: 350 });
   const [locked, setLocked] = useState(false);
@@ -870,19 +728,16 @@ export default function OTCMarketDashboard() {
   const nextId = useRef(1);
   const candles = useRef<Candle[]>([]);
   const prices = useRef<number[]>([]);
-  const lastSignature = useRef("");
   const lastLearnedCandleId = useRef(0);
   const lastAutoScanAt = useRef(0);
   const pending = useRef<Signal | null>(null);
-  const zigzagRef = useRef<ZigZagPoint[]>([]);
-  const snrLevelsRef = useRef<SNRLevel[]>([]);
   const lastSignalMinute = useRef(-1);
   const deepScanActive = useRef(false);
   const scanIterations = useRef(0);
   const imageCanvasRef = useRef<HTMLCanvasElement>(null);
   const lastMatchedRule = useRef<ExtractedRule | null>(null);
   const brain = useRef<Brain>({
-    memories: [], trades: [], zigzag: [], structure: [], autoPatterns: [], extractedRules: [...SEED_RULES], winRate: 0,
+    memories: [], trades: [], autoPatterns: [], extractedRules: [...SEED_RULES], winRate: 0,
   });
 
   const updateStats = useCallback(() => {
@@ -890,8 +745,6 @@ export default function OTCMarketDashboard() {
       candles: candles.current.length,
       memories: brain.current.memories.length,
       trades: brain.current.trades.length,
-      zigzag: zigzagRef.current.length,
-      structure: brain.current.structure.length,
       winRate: brain.current.winRate,
       autoPatterns: brain.current.autoPatterns.length,
       extractedRules: brain.current.extractedRules.length,
@@ -918,14 +771,13 @@ export default function OTCMarketDashboard() {
       const request = db.transaction(STORE, "readonly").objectStore(STORE).get(KEY);
       request.onsuccess = () => {
         if (!request.result) return;
+        // Explicit migration: old saved ZigZag/structure keys are intentionally ignored.
         brain.current = {
-          ...brain.current, ...request.result,
           memories: request.result.memories ?? [],
           trades: request.result.trades ?? [],
-          zigzag: request.result.zigzag ?? [],
-          structure: request.result.structure ?? [],
           autoPatterns: request.result.autoPatterns ?? [],
           extractedRules: request.result.extractedRules ?? [...SEED_RULES],
+          winRate: request.result.winRate ?? 0,
         };
         updateStats();
         setStatus(`TRADER_YODHA_X_AI memory loaded: ${brain.current.trades.length} trades, ${brain.current.autoPatterns.length} auto-patterns.`);
@@ -996,86 +848,31 @@ export default function OTCMarketDashboard() {
     return prices.current.at(-1) ?? null;
   }, [scaledRoi]);
 
-  // Paint overlay: candles, IDs, ZigZag lines, HH/HL/LH/LL labels, and horizontal S/R lines
-  const paint = useCallback((found: Candle[], zigzag: ZigZagPoint[], snr: SNRLevel[]) => {
-    const canvas = overlayRef.current; const video = videoRef.current;
+  // Paint detected candle boxes; no ZigZag or swing-structure overlays.
+  const paint = useCallback((found: Candle[], snr: SNRLevel[]) => {
+    const canvas=overlayRef.current, video=videoRef.current;
     if (!canvas || !video) return;
-    canvas.width = video.videoWidth || canvas.clientWidth;
-    canvas.height = video.videoHeight || canvas.clientHeight;
-    const context = canvas.getContext("2d"); if (!context) return;
-    context.clearRect(0, 0, canvas.width, canvas.height);
-    const box = scaledRoi();
-    context.save();
-    context.translate(box.x, box.y);
-
-    // Draw horizontal S/R lines first (behind candles)
-    snr.forEach((level) => {
-      context.strokeStyle = level.type === "RESISTANCE" ? "#f87171" : "#4ade80";
-      context.lineWidth = 1.5;
-      context.setLineDash([6, 4]);
-      context.beginPath();
-      context.moveTo(0, level.y);
-      context.lineTo(box.width, level.y);
-      context.stroke();
-      context.setLineDash([]);
-      context.fillStyle = level.type === "RESISTANCE" ? "#f87171" : "#4ade80";
-      context.font = "bold 9px monospace";
-      const tag = level.price ? `${level.type === "RESISTANCE" ? "R" : "S"} ${level.price.toFixed(5)} (${level.touches}x)` : `${level.label}`;
-      context.fillText(tag, 4, level.y - 3);
+    canvas.width=video.videoWidth || canvas.clientWidth;
+    canvas.height=video.videoHeight || canvas.clientHeight;
+    const ctx=canvas.getContext("2d"); if (!ctx) return;
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    const box=scaledRoi(); ctx.save(); ctx.translate(box.x,box.y);
+    snr.forEach(level=>{
+      ctx.strokeStyle=level.type==="RESISTANCE"?"#f87171":"#4ade80";
+      ctx.lineWidth=1; ctx.setLineDash([5,5]); ctx.beginPath();
+      ctx.moveTo(0,level.y); ctx.lineTo(box.width,level.y); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle=ctx.strokeStyle; ctx.font="10px monospace"; ctx.fillText(`${level.label} · context`,4,level.y-3);
     });
-
-    // Draw candle outlines and IDs
-    found.forEach((candle) => {
-      context.strokeStyle = candle.color === "GREEN" ? "#84cc16" : "#f43f5e";
-      context.fillStyle = context.strokeStyle;
-      context.lineWidth = 1.5;
-      context.strokeRect(candle.x, candle.bodyTop, candle.width, Math.max(2, candle.body));
-      context.beginPath();
-      context.moveTo(candle.x + candle.width / 2, candle.top);
-      context.lineTo(candle.x + candle.width / 2, candle.bottom);
-      context.stroke();
-      context.font = "bold 10px monospace";
-      context.fillText(String(candle.id), candle.x, Math.max(10, candle.top - 3));
+    found.forEach(c=>{
+      ctx.strokeStyle=c.color==="GREEN"?"#84cc16":"#f43f5e";
+      ctx.lineWidth=1.5; ctx.strokeRect(c.x,c.bodyTop,c.width,Math.max(2,c.body));
+      ctx.beginPath(); ctx.moveTo(c.x+c.width/2,c.top); ctx.lineTo(c.x+c.width/2,c.bottom); ctx.stroke();
+      ctx.font="9px monospace"; ctx.fillStyle=ctx.strokeStyle; ctx.fillText(String(c.id),c.x,Math.max(10,c.top-3));
     });
+    ctx.restore();
+  },[scaledRoi]);
 
-    // Draw ZigZag lines
-    if (zigzag.length >= 2) {
-      context.strokeStyle = "#fbbf24";
-      context.lineWidth = 2;
-      context.setLineDash([]);
-      context.beginPath();
-      let started = false;
-      zigzag.forEach((point) => {
-        const candle = found.find((c) => c.id === point.candleId);
-        if (!candle) return;
-        const x = candle.x + candle.width / 2;
-        if (!started) { context.moveTo(x, point.y); started = true; }
-        else context.lineTo(x, point.y);
-      });
-      context.stroke();
-      zigzag.forEach((point) => {
-        const candle = found.find((c) => c.id === point.candleId);
-        if (!candle) return;
-        context.fillStyle = point.type === "HIGH" ? "#34d399" : "#fb7185";
-        context.beginPath();
-        context.arc(candle.x + candle.width / 2, point.y, 3, 0, Math.PI * 2);
-        context.fill();
-      });
-    }
-
-    // Draw HH/HL/LH/LL labels
-    zigzag.slice(-8).forEach((point) => {
-      const candle = found.find((c) => c.id === point.candleId);
-      if (!candle) return;
-      context.fillStyle = point.label === "HH" || point.label === "HL" ? "#34d399" : "#fb7185";
-      context.font = "bold 11px monospace";
-      context.fillText(point.label, candle.x, point.type === "HIGH" ? point.y - 8 : point.y + 16);
-    });
-
-    context.restore();
-  }, [scaledRoi]);
-
-  // Analyze a single frame: detect candles, ZigZag, SNR levels, learn, paint
+  // Analyze a single frame: detect candles, secondary S/R, learn, paint
   const analyzeFrame = useCallback(async () => {
     if (busy.current || !videoRef.current || !canvasRef.current) return;
     busy.current = true;
@@ -1094,20 +891,12 @@ export default function OTCMarketDashboard() {
       });
       candles.current = candles.current.slice(-MAX_CANDLES);
 
-      const zigzagPoints = calculateZigZag(candles.current, ZIGZAG_DEVIATION, ZIGZAG_DEPTH, ZIGZAG_BACKSTEP);
-      zigzagRef.current = zigzagPoints;
-
-      brain.current.structure = zigzagPoints.map((p) => ({ label: p.label, y: p.y, candleId: p.candleId })).slice(-30);
-
-      // Auto horizontal S/R levels
-      const levels = calculateSNRLevels(zigzagPoints, candles.current, prices.current);
-      snrLevelsRef.current = levels;
+      // Secondary S/R context only; candle traps remain the primary engine.
+      const levels = calculateSNRLevels(candles.current);
       setSnrLevels(levels);
 
       const latest = candles.current.at(-1);
       if (latest) {
-        const signature = `${latest.color}|${latest.x}|${latest.top}|${latest.bottom}`;
-        lastSignature.current = signature;
         // A new right-edge candle means the previous right-edge candle is closed.
         if (latest.id !== lastLearnedCandleId.current && candles.current.length >= 7) {
           lastLearnedCandleId.current = latest.id;
@@ -1117,22 +906,8 @@ export default function OTCMarketDashboard() {
         }
       }
 
-      void readPrice(context).then((price) => {
-        if (price && zigzagPoints.length > 0) {
-          const lastPivot = zigzagPoints[zigzagPoints.length - 1];
-          const type = lastPivot.type;
-          const existing = brain.current.zigzag.find((item) => item.type === type && Math.abs(item.price - price) < 0.0003);
-          if (existing) existing.occurrences++;
-          else brain.current.zigzag.push({ price, type, occurrences: 1 });
-          brain.current.zigzag = brain.current.zigzag.slice(-30);
-        }
-      });
-
-      paint(
-        found.map((item) => candles.current.find((c) => c.x === item.x) ?? item),
-        zigzagPoints,
-        levels,
-      );
+      void readPrice(context);
+      paint(found.map(item => candles.current.find(c => c.x === item.x) ?? item), levels);
     } finally { busy.current = false; }
   }, [learn, paint, readPrice, saveBrain, scaledRoi, updateStats]);
 
@@ -1176,18 +951,16 @@ export default function OTCMarketDashboard() {
 
     const latest = recent.at(-1)!;
     const technical = getIndicators(prices.current);
-    const zigzagPoints = zigzagRef.current;
     const memory = recent.length === 5 ? brain.current.memories.find((item) => item.key === recent.map(token).join(">")) ?? null : null;
-    const structure = zigzagPoints.at(-1)?.label ?? null;
 
     const patterns: PatternFlags = {
       sequential7: detectSequential7(allCandles, brain.current),
-      breakdown: detectBreakdown(allCandles, zigzagPoints),
+      breakdown: detectBreakdown(allCandles),
       wickRejection: detectWickRejection(allCandles),
-      confluence: detectConfluence(allCandles, zigzagPoints, price, round, brain.current),
-      trap: detectTraps(allCandles, zigzagPoints),
+      confluence: detectConfluence(allCandles, price, round),
+      trap: detectTraps(allCandles),
       autoPrediction: getAutoPrediction(allCandles, brain.current),
-      extractedRule: detectExtractedRules(allCandles, zigzagPoints, brain.current.extractedRules),
+      extractedRule: detectExtractedRules(allCandles, brain.current.extractedRules),
     };
 
     let call = 0; let put = 0;
@@ -1199,24 +972,21 @@ export default function OTCMarketDashboard() {
       if (technical.rsi14 < 35) { call += 2; reasons.push(`RSI14 oversold ${technical.rsi14.toFixed(1)}`); }
       if (technical.rsi14 > 65) { put += 2; reasons.push(`RSI14 overbought ${technical.rsi14.toFixed(1)}`); }
     }
-    if (structure === "HH" || structure === "HL") { call++; reasons.push(`structure ${structure}`); }
-    if (structure === "LH" || structure === "LL") { put++; reasons.push(`structure ${structure}`); }
 
     if (patterns.sequential7.detected && patterns.sequential7.prediction !== "WAIT") {
       if (patterns.sequential7.prediction === "CALL") { call += 3; reasons.push(`7-candle sequential CALL (${patterns.sequential7.confidence.toFixed(0)}%)`); }
       else { put += 3; reasons.push(`7-candle sequential PUT (${patterns.sequential7.confidence.toFixed(0)}%)`); }
     }
-    if (patterns.breakdown.detected) { put += 3; reasons.push(`2-red breakdown: ${patterns.breakdown.level}`); }
+    if (patterns.breakdown.detected) {
+      if (patterns.breakdown.direction === "CALL") call += 2; else put += 2;
+      reasons.push(`Candle-sequence reversal: ${patterns.breakdown.level}`);
+    }
     if (patterns.wickRejection.detected) {
       if (patterns.wickRejection.direction === "CALL") { call += 3; reasons.push("3-candle lower wick rejection"); }
       else { put += 3; reasons.push("3-candle upper wick rejection"); }
     }
-    if (patterns.confluence.score >= 2) {
-      const nearLow = zigzagPoints.some((p) => p.type === "LOW" && Math.abs(p.y - latest.bottom) < CONFLUENCE_PROXIMITY_PX);
-      const nearHigh = zigzagPoints.some((p) => p.type === "HIGH" && Math.abs(p.y - latest.top) < CONFLUENCE_PROXIMITY_PX);
-      if (nearLow) { call += patterns.confluence.score; reasons.push(`confluence (${patterns.confluence.points.join(" + ")})`); }
-      else if (nearHigh) { put += patterns.confluence.score; reasons.push(`confluence (${patterns.confluence.points.join(" + ")})`); }
-    }
+    // S/R and round-number context are deliberately weak; never trigger alone.
+    if (patterns.confluence.score >= 2) reasons.push(`secondary context (${patterns.confluence.points.join(" + ")})`);
     if (patterns.trap.detected) {
       if (patterns.trap.direction === "CALL") { call += 7; reasons.push(`HIGH-PRIORITY TRAP (${patterns.trap.score}/100): ${patterns.trap.type} → CALL`); }
       else { put += 7; reasons.push(`HIGH-PRIORITY TRAP (${patterns.trap.score}/100): ${patterns.trap.type} → PUT`); }
@@ -1238,7 +1008,7 @@ export default function OTCMarketDashboard() {
     }
 
     const total = call + put;
-    let nextSignal: Signal = total < 3 || Math.abs(call - put) < 0.5 ? "WAIT" : call > put ? "CALL" : "PUT";
+    let nextSignal: Signal = total < 5 || Math.abs(call - put) < 2 ? "WAIT" : call > put ? "CALL" : "PUT";
     // A confirmed trap is the primary setup. If strong evidence points the other
     // way, stand aside rather than forcing a counter-trap trade.
     if (patterns.trap.detected && patterns.trap.score >= 75) {
@@ -1257,7 +1027,7 @@ export default function OTCMarketDashboard() {
       reasons.push("** REVERSE LOGIC ACTIVATED ** (pattern loss streak detected — signal flipped)");
     }
 
-    setAnalysis({ candles: recent, price, confidence, sequence: recent.map(token), indicators: technical, structure, patterns, reversed: signalReversed, reasons });
+    setAnalysis({ candles: recent, price, confidence, sequence: recent.map(token), indicators: technical, patterns, reversed: signalReversed, reasons });
     setReversed(signalReversed);
     pending.current = nextSignal === "WAIT" ? null : nextSignal;
 
@@ -1402,7 +1172,7 @@ export default function OTCMarketDashboard() {
         <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
           <div>
             <h1 className="text-2xl font-bold text-cyan-400 tracking-wider">TRADER YODHA X AI</h1>
-            <p className="text-slate-500 text-sm">OTC Trap Intelligence — 120s Deep Scan + Candle Vision + Auto S/R + Learning Brain</p>
+            <p className="text-slate-500 text-sm">Candle-by-Candle Trap Intelligence — 120s Scan + Adaptive Pattern Learning</p>
           </div>
           <div className="flex items-center gap-3">
             <div className="text-right mr-2">
@@ -1442,7 +1212,7 @@ export default function OTCMarketDashboard() {
               {scanning && (
                 <div className="mt-2 flex items-center gap-2">
                   <Loader2 className="w-3 h-3 animate-spin text-cyan-400" />
-                  <span className="text-xs text-cyan-400 font-mono">Re-checking fake breakouts, sweeps, rejection & candle structure...</span>
+                  <span className="text-xs text-cyan-400 font-mono">Checking candle bodies, wicks, failed breaks, exhaustion & sequence behaviour...</span>
                 </div>
               )}
             </div>
@@ -1466,8 +1236,6 @@ export default function OTCMarketDashboard() {
                 {[
                   ["Candles", stats.candles, "text-cyan-400"],
                   ["Patterns", stats.memories, "text-amber-400"],
-                  ["ZigZag Points", stats.zigzag, "text-yellow-400"],
-                  ["HH/HL/LH/LL", stats.structure, "text-sky-400"],
                   ["Auto Patterns", stats.autoPatterns, "text-fuchsia-400"],
                   ["S/R Levels", snrLevels.length, "text-rose-400"],
                 ].map(([label, value, color]) => (
@@ -1521,7 +1289,7 @@ export default function OTCMarketDashboard() {
                   </div>
                   <div className="flex items-center gap-2">
                     <span className={`w-4 h-4 inline-block rounded-full ${analysis.patterns.breakdown.detected ? "bg-red-500" : "bg-slate-700"}`} />
-                    <span className="text-slate-400">2-Red Breakdown:</span>
+                    <span className="text-slate-400">Candle Sequence Reversal:</span>
                     <span className={analysis.patterns.breakdown.detected ? "text-red-400 font-bold" : "text-slate-600"}>
                       {analysis.patterns.breakdown.detected ? analysis.patterns.breakdown.level : "None"}
                     </span>
@@ -1578,7 +1346,7 @@ export default function OTCMarketDashboard() {
                 <div className="text-xs text-slate-300 space-y-2 font-mono">
                   <div>Latest: #{latest?.id} {latest?.shape}</div>
                   <div>Price: {priceText(analysis.price)} {round ? "ROUND SNR" : ""}</div>
-                  <div>Structure: {analysis.structure ?? "Awaiting pivot"}</div>
+                  <div>Candle sequence: {analysis.sequence.length} recent candles</div>
                   <div>Sequence: <span className="text-cyan-300 break-all">{analysis.sequence.join(" → ")}</span></div>
                   <div>Evidence: <span className="text-emerald-400">{analysis.confidence.toFixed(1)}%</span></div>
                   <div>RSI14: {analysis.indicators.rsi14 == null ? "—" : analysis.indicators.rsi14.toFixed(1)}</div>
@@ -1592,7 +1360,7 @@ export default function OTCMarketDashboard() {
           <div className="lg:col-span-2 space-y-4">
             <div className={card}>
               <div className="flex items-center justify-between mb-3">
-                <span className="text-xs font-bold text-slate-400">OTC CHART + CANDLE VISION + ZIGZAG + AUTO S/R LINES</span>
+                <span className="text-xs font-bold text-slate-400">OTC CHART + CANDLE VISION + SECONDARY S/R CONTEXT</span>
                 {active && <button onClick={() => setLocked((v) => !v)} className="px-3 py-1 rounded text-xs font-bold text-cyan-400 bg-cyan-900/60">{locked ? "ROI Locked" : "Drag / Resize ROI"}</button>}
               </div>
               <div ref={containerRef} className="bg-[#020617] rounded-lg aspect-video flex items-center justify-center overflow-hidden border border-slate-900 relative select-none">
