@@ -116,9 +116,7 @@ const AUTO_PATTERN_MIN_OCCURRENCES = 2;
 const SCAN_INTERVAL_MS = 250;
 const MANUAL_SCAN_ITERATIONS = 15;
 const AUTO_SCAN_MAX_ITERATIONS = 60;
-const OTC_ANALYSIS_SECONDS = 120;
-const OTC_SIGNAL_SECONDS = 60;
-const OTC_CYCLE_SECONDS = OTC_ANALYSIS_SECONDS + OTC_SIGNAL_SECONDS;
+const OTC_CANDLE_SECONDS = 60;
 
 const token = (c: Candle) => `${c.color[0]}-${c.shape}`;
 const roundNumber = (p: number) => /(?:000|500)$/.test(p.toFixed(5));
@@ -732,10 +730,10 @@ export default function OTCMarketDashboard() {
   const candles = useRef<Candle[]>([]);
   const prices = useRef<number[]>([]);
   const lastLearnedCandleId = useRef(0);
+  const lastAutoScanAt = useRef(0);
   const pending = useRef<Signal | null>(null);
-  const lastSignalMinute = useRef(-1); // last cycle in which a signal was published
+  const lastSignalMinute = useRef(-1); // stores the 3-minute UTC cycle ID already signalled
   const lastCycleId = useRef(-1);
-  const lastAutoScanCycle = useRef(-1);
   const deepScanActive = useRef(false);
   const scanIterations = useRef(0);
   const imageCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -1043,7 +1041,7 @@ export default function OTCMarketDashboard() {
     const autoText = patterns.autoPrediction.prediction !== "WAIT" ? ` | AUTO: ${patterns.autoPrediction.prediction}` : "";
     const ruleText = patterns.extractedRule.detected ? ` | IMG-RULE: ${patterns.extractedRule.rule}` : "";
     const confidenceLabel = nextSignal !== "WAIT" && confidence < 60 ? "LOW CONFIDENCE" : "CONFIDENCE OK";
-    setStatus(`2-minute OTC analysis complete: ${nextSignal} prepared for the 3rd-minute entry | ${confidenceLabel} | ${confidence.toFixed(1)}% evidence balance | price ${price.toFixed(5)}${patterns.trap.detected ? ` | TRAP ${patterns.trap.score}/100` : ""}${trapText}${autoText}${ruleText}${reverseText}`);
+    setStatus(`2M UTC-aligned OTC analysis complete: ${nextSignal} | ${confidenceLabel} | ${confidence.toFixed(1)}% evidence balance | price ${price.toFixed(5)}${patterns.trap.detected ? ` | TRAP ${patterns.trap.score}/100` : ""}${trapText}${autoText}${ruleText}${reverseText}`);
 
     deepScanActive.current = false;
     setScanning(false);
@@ -1051,11 +1049,13 @@ export default function OTCMarketDashboard() {
 
   // ============================================
   // DYNAMIC CONTINUOUS OTC TRAP SCAN LOOP
-  // Auto mode scans near the end of the 2-minute analysis window in each 3-minute cycle.
-  // Re-checks OCR, candle shapes, rejection and sweep evidence across frames.
+  // Deep analysis is performed during the second minute of each 3-minute cycle.
+  // The existing candle/trap analysis logic is unchanged.
   // ============================================
 
   const runContinuousScan = async (manual: boolean) => {
+    // Do not start a new analysis while the one-minute signal window is active.
+    if (Math.floor(Date.now() / 60000) % 3 === 2) return;
     if (deepScanActive.current) return;
     deepScanActive.current = true;
     scanIterations.current = 0;
@@ -1086,11 +1086,10 @@ export default function OTCMarketDashboard() {
         );
       }
 
-      // Auto scan stops just before the 2-minute analysis window ends.
+      // Auto scan stops just before the UTC minute boundary.
       if (!manual) {
-        const now = new Date();
-        const cyclePosition = (now.getMinutes() % 3) * 60 + now.getSeconds();
-        if (cyclePosition >= OTC_ANALYSIS_SECONDS - 2) break;
+        const seconds = new Date().getUTCSeconds();
+        if (seconds >= 58) break;
       }
 
       await new Promise((r) => setTimeout(r, SCAN_INTERVAL_MS));
@@ -1100,53 +1099,60 @@ export default function OTCMarketDashboard() {
   };
 
   // ============================================
-  // 3-MINUTE CYCLE: 2-MINUTE ANALYSIS + 1-MINUTE SIGNAL WINDOW
-  // Uses the local clock as a best-effort fallback because broker candle
-  // timer pixels are not exposed as a reliable machine-readable feed.
+  // UTC-ALIGNED 2-MINUTE ANALYSIS + 1-MINUTE SIGNAL CYCLE
+  // Minute phases 0 and 1: analyze, keep WAIT visible.
+  // Minute phase 2: publish the prepared signal at the new UTC candle
+  // and keep it visible until the next UTC minute/cycle begins.
   // ============================================
   useEffect(() => {
     const timer = window.setInterval(() => {
-      const now = new Date();
-      const seconds = now.getSeconds();
-      const cyclePosition = (now.getMinutes() % 3) * 60 + seconds;
-      const cycleId = Math.floor(now.getTime() / (OTC_CYCLE_SECONDS * 1000));
+      const nowMs = Date.now();
+      const utcMinuteId = Math.floor(nowMs / 60000);
+      const seconds = Math.floor((nowMs % 60000) / 1000);
+      const ms = nowMs % 1000;
+      const phase = utcMinuteId % 3; // 0, 1 = analysis; 2 = signal
+      const cycleId = Math.floor(utcMinuteId / 3);
 
-      // Countdown points to the next fixed signal time during analysis, and to
-      // the end of the current one-minute signal window while a signal is live.
-      const remaining = cyclePosition < OTC_ANALYSIS_SECONDS
-        ? OTC_ANALYSIS_SECONDS - cyclePosition
-        : OTC_SIGNAL_SECONDS - (cyclePosition - OTC_ANALYSIS_SECONDS);
-      setCountdown(Math.max(0, remaining));
+      if (phase < 2) {
+        const analysisElapsed = phase * 60 + seconds + ms / 1000;
+        setCountdown(Math.max(0, Math.ceil(120 - analysisElapsed)));
+      } else {
+        setCountdown(Math.max(0, Math.ceil(60 - seconds - ms / 1000)));
+      }
 
-      // At the start of each new 3-minute cycle, expire the previous signal and
-      // begin a clean 2-minute WAIT/analysis phase.
+      // At the start of a new 3-minute UTC cycle, hide the old signal.
       if (lastCycleId.current !== cycleId) {
         lastCycleId.current = cycleId;
-        pending.current = null;
         setSignal("WAIT");
-        setReversed(false);
-        setStatus("2-minute analysis phase started — WAIT. New signal is scheduled for the 3rd minute.");
-      }
-
-      // Publish only at the fixed start of minute 3, and keep that signal visible
-      // for this one-minute window. It is automatically hidden at the next cycle.
-      if (cyclePosition >= OTC_ANALYSIS_SECONDS && cyclePosition <= OTC_ANALYSIS_SECONDS + 5 &&
-          pending.current && lastSignalMinute.current !== cycleId) {
-        lastSignalMinute.current = cycleId;
-        const nextSignal = pending.current;
-        setSignal(nextSignal);
-        setStatus(`TRADER_YODHA_X_AI ${nextSignal} signal active — fixed 1-minute trade window.`);
         pending.current = null;
+        setReversed(false);
+        setStatus("2-minute OTC analysis started — WAIT. Signal will appear at the next scheduled UTC candle after analysis.");
       }
 
-      // Deep scan once per cycle, near the end of minute 2, leaving time to
-      // finalize before the signal is released at the start of minute 3.
-      if (active && cyclePosition >= 96 && cyclePosition <= 98 &&
-          !deepScanActive.current && lastAutoScanCycle.current !== cycleId) {
-        lastAutoScanCycle.current = cycleId;
+      // Publish only at the beginning of the third UTC minute.
+      // The signal then remains visible for this full 1-minute candle.
+      if (phase === 2 && seconds <= 5 && pending.current && lastSignalMinute.current !== cycleId) {
+        const nextSignal = pending.current;
+        lastSignalMinute.current = cycleId;
+        setSignal(nextSignal);
+        setStatus(`TRADER_YODHA_X_AI signal active: ${nextSignal} — new UTC candle started. Signal window: 1 minute.`);
+        pending.current = null;
+      } else if (phase === 2 && seconds <= 5 && lastSignalMinute.current !== cycleId) {
+        // No valid direction was prepared: keep WAIT rather than inventing a trade.
+        lastSignalMinute.current = cycleId;
+        setSignal("WAIT");
+        pending.current = null;
+        setStatus("2-minute analysis complete, but no clear setup was prepared. WAIT for the next cycle.");
+      }
+
+      // Run the multi-frame trap confirmation near the end of analysis minute 2.
+      // This leaves time to finish before the signal candle starts.
+      if (active && phase === 1 && seconds >= 42 && seconds <= 44 &&
+          !deepScanActive.current && nowMs - lastAutoScanAt.current >= 55000) {
+        lastAutoScanAt.current = nowMs;
         void runContinuousScan(false);
       }
-    }, 200);
+    }, 100);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   });
@@ -1206,7 +1212,7 @@ export default function OTCMarketDashboard() {
         <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
           <div>
             <h1 className="text-2xl font-bold text-cyan-400 tracking-wider">TRADER YODHA X AI</h1>
-            <p className="text-slate-500 text-sm">2-Minute Market Analysis + Fixed 1-Minute Signal Window — Adaptive Pattern Learning</p>
+            <p className="text-slate-500 text-sm">Candle-by-Candle Trap Intelligence — 2-Min UTC Analysis + 1-Min Signal</p>
           </div>
           <div className="flex items-center gap-3">
             <div className="text-right mr-2">
@@ -1231,16 +1237,16 @@ export default function OTCMarketDashboard() {
             <div className={card}>
               <button
                 onClick={() => void runContinuousScan(true)}
-                disabled={!active || scanning}
-                className={`w-full py-4 rounded-xl font-bold text-lg flex items-center justify-center gap-3 ${!active || scanning ? "bg-slate-700 text-slate-500" : "bg-cyan-600 hover:bg-cyan-500 text-white"}`}
+                disabled={!active || scanning || Math.floor(Date.now() / 60000) % 3 === 2}
+                className={`w-full py-4 rounded-xl font-bold text-lg flex items-center justify-center gap-3 ${!active || scanning || Math.floor(Date.now() / 60000) % 3 === 2 ? "bg-slate-700 text-slate-500" : "bg-cyan-600 hover:bg-cyan-500 text-white"}`}
               >
                 {scanning && <Loader2 className="w-6 h-6 animate-spin" />}
                 {scanning ? `DEEP TRAP SCAN RUNNING — ${scanCount} frames` : "FORCE MANUAL TRAP SCAN"}
               </button>
               <div className="mt-4 flex items-center justify-between text-sm">
-                <span className="text-slate-500">{signal !== "WAIT" ? "Signal Expires In:" : "Next Signal In:"}</span>
+                <span className="text-slate-500">{signal === "WAIT" ? "Analysis / Next Signal:" : "Signal expires in:"}</span>
                 <span className={`font-mono text-xl ${entryWindow ? "text-emerald-400 font-bold animate-pulse" : "text-amber-400"}`}>
-                  {countdown}s {entryWindow && "— ENTRY WINDOW"}
+                  {countdown}s {entryWindow && "— SIGNAL ACTIVE"}
                 </span>
               </div>
               {scanning && (
@@ -1425,7 +1431,7 @@ export default function OTCMarketDashboard() {
             <div className={`${card} p-6`}>
               <div className="flex items-center justify-between mb-4">
                 <span className="px-3 py-1 bg-amber-900/50 text-amber-300 text-xs font-bold rounded">TRADER YODHA X — OTC TRAP-FIRST SIGNAL ENGINE</span>
-                <span className="text-xs text-slate-500 font-mono flex items-center gap-1"><Activity className="w-3 h-3" />2M Analysis / 1M Signal</span>
+                <span className="text-xs text-slate-500 font-mono flex items-center gap-1"><Activity className="w-3 h-3" />2-Min Analysis · 1-Min Signal</span>
               </div>
               <div className="text-center py-8">
                 <div className={`inline-block px-14 py-6 rounded-2xl text-6xl font-black tracking-widest border-4 ${signal === "CALL" ? "bg-emerald-500/10 border-emerald-400 text-emerald-400" : signal === "PUT" ? "bg-red-500/10 border-red-400 text-red-400" : "bg-slate-800 border-slate-700 text-slate-600"}`}>
