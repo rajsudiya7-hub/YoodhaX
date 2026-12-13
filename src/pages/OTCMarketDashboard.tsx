@@ -1,78 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { createWorker } from "tesseract.js";
-import { Loader2, AlertTriangle, TrendingUp, TrendingDown, Shield, Activity } from "lucide-react";
-import { getBrain, loadSharedBrain, persistSharedBrain } from "@/brain/brainStore";
-import type { Brain, Candle, Memory, Signal, Outcome, ExtractedRule, ImageMetrics, PatternFlags } from "@/brain/brainTypes";
-import {
-  token, microToken, autoLearn, getAutoPrediction,
-  detectSequential7, detectBreakdown, detectWickRejection, detectTraps,
-  detectCandles, extractImageMetrics, detectExtractedRules, generateVariant,
-  AUTO_PATTERN_MIN_LENGTH, AUTO_PATTERN_MAX_LENGTH, REVERSE_LOSS_STREAK,
-} from "@/brain/brainEngine";
-import { useNavigate } from "react-router-dom";
-import { Brain as BrainIcon } from "lucide-react";
-
-// ============================================
-// LOCAL VIEW TYPES (OTC-specific)
-// ============================================
-
-type Indicators = { rsi14: number | null };
-
-// ============================================
-// CONSTANTS — OTC Optimized
-// ============================================
-
-const MAX_CANDLES = 120;
-const WICK_REJECTION_RATIO = 1.5;
-const WICK_REJECTION_COUNT = 3;
-const REVERSE_LOSS_STREAK_OTC = REVERSE_LOSS_STREAK;
-
-const SCAN_INTERVAL_MS = 250;
-const MANUAL_SCAN_ITERATIONS = 15;
-const AUTO_SCAN_MAX_ITERATIONS = 60;
-const OTC_CANDLE_SECONDS = 60;
-
-const priceText = (p: number | null) => (p == null ? "—" : p.toFixed(5));
-const card = "bg-[#0f172a] rounded-xl p-5 border border-slate-800";
-
-// ============================================
-// INDICATORS — RSI14 only
-// ============================================
-
-function getIndicators(values: number[]): Indicators {
-  if (!values.length) return { rsi14: null };
-  const recent = values.slice(-15);
-  let gain = 0;
-  let loss = 0;
-  for (let i = 1; i < recent.length; i++) {
-    const delta = recent[i] - recent[i - 1];
-    if (delta >= 0) gain += delta;
-    else loss += Math.abs(delta);
-  }
-  const rsi14 =
-    recent.length === 15
-      ? loss === 0
-        ? 100
-        : 100 - 100 / (1 + gain / loss)
-      : null;
-  return { rsi14 };
-}
-
-// Candle-only market condition filter. Pixel-derived ranges are relative visual measures,
-// not exchange OHLC or a guarantee of market direction.
-function classifyMarketCondition(candles: Candle[]): "TRENDING" | "SIDEWAYS" | "CHOPPY" | "INSUFFICIENT" {
-  const recent = candles.slice(-8);
-  if (recent.length < 8) return "INSUFFICIENT";
-  const directions = recent.map(c => c.color === "GREEN" ? 1 : c.color === "RED" ? -1 : 0);
-  const flips = directions.slice(1).filter((v, i) => v !== directions[i] && v !== 0 && directions[i] !== 0).length;
-  const directionalShare = Math.abs(directions.reduce((a, b) => a + b, 0)) / directions.length;
-  const avgBody = recent.reduce((sum, c) => sum + c.body, 0) / recent.length;
-  const avgRange = recent.reduce((sum, c) => sum + Math.max(1, c.bottom - c.top), 0) / recent.length;
-  const bodyRatio = avgBody / Math.max(1, avgRange);
-  if (flips >= 6 || (flips >= 5 && directionalShare < 0.25)) return "CHOPPY";
-  if (directionalShare >= 0.5 && bodyRatio >= 0.28) return "TRENDING";
-  return "SIDEWAYS";
-}
+import { Loader2, AlertTriangle, TrendingUp, TrendingDown, Shield, Zap, Activity, Layers, Image as ImageIcon, Brain } from "lucide-react";
 
 // ============================================
 // TYPES
@@ -118,7 +46,23 @@ type Brain = {
 
 type Indicators = { rsi14: number | null };
 
+type SNRLevel = {
+  y: number;
+  type: "SUPPORT" | "RESISTANCE";
+  touches: number;
+  price: number | null;
+  label: string;
+};
 
+type PatternFlags = {
+  sequential7: { detected: boolean; prediction: Signal; confidence: number };
+  breakdown: { detected: boolean; direction: "CALL" | "PUT"; level: string };
+  wickRejection: { detected: boolean; direction: "CALL" | "PUT"; count: number };
+  confluence: { score: number; points: string[] };
+  trap: { detected: boolean; type: string; direction: "CALL" | "PUT"; score: number; confirmations: string[] };
+  autoPrediction: { prediction: Signal; confidence: number; matched: string };
+  extractedRule: { detected: boolean; rule: string; direction: "CALL" | "PUT"; confidence: number };
+};
 
 // Image-extracted pattern with exact visual metrics
 type ExtractedRule = {
@@ -128,7 +72,7 @@ type ExtractedRule = {
   upperWickPct: number;
   lowerWickPct: number;
   colorFlow: string;
-  levelBehavior: "RECENT_EXTREME_SWEEP" | "EXHAUSTION_SWEEP" | "NONE";
+  levelBehavior: "SR_REJECTION" | "FAKE_BREAKOUT" | "EXHAUSTION_SWEEP" | "NONE";
   direction: "CALL" | "PUT";
   trustWeight: number;
   occurrences: number;
@@ -163,6 +107,8 @@ const WICK_REJECTION_COUNT = 3;
 const TRAP_WICK_MULTIPLIER = 2.5;
 const REVERSE_LOSS_STREAK = 2;
 
+const SNR_CLUSTER_PROXIMITY_PX = 10;
+const SNR_MAX_LEVELS = 8;
 const AUTO_PATTERN_MIN_LENGTH = 2;
 const AUTO_PATTERN_MAX_LENGTH = 4;
 const AUTO_PATTERN_MIN_OCCURRENCES = 2;
@@ -173,6 +119,7 @@ const AUTO_SCAN_MAX_ITERATIONS = 60;
 const OTC_CANDLE_SECONDS = 60;
 
 const token = (c: Candle) => `${c.color[0]}-${c.shape}`;
+const roundNumber = (p: number) => /(?:000|500)$/.test(p.toFixed(5));
 const priceText = (p: number | null) => (p == null ? "—" : p.toFixed(5));
 const card = "bg-[#0f172a] rounded-xl p-5 border border-slate-800";
 
@@ -204,6 +151,29 @@ function getIndicators(values: number[]): Indicators {
         : 100 - 100 / (1 + gain / loss)
       : null;
   return { rsi14 };
+}
+
+// ============================================
+// SECONDARY CANDLE-CLUSTER SUPPORT & RESISTANCE
+// ============================================
+// Repeated candle extremes form optional context levels
+// ============================================
+
+function calculateSNRLevels(candles: Candle[]): SNRLevel[] {
+  // Context only: repeated candle extremes are clustered. These levels never
+  // create a trade by themselves because screen pixels are not calibrated OHLC.
+  const clusters: Array<{ y: number; type: "SUPPORT" | "RESISTANCE"; touches: number }> = [];
+  const recent = candles.slice(-40);
+  for (const c of recent) {
+    for (const point of [{ y: c.top, type: "RESISTANCE" as const }, { y: c.bottom, type: "SUPPORT" as const }]) {
+      const match = clusters.find(v => v.type === point.type && Math.abs(v.y - point.y) <= SNR_CLUSTER_PROXIMITY_PX);
+      if (match) { match.y = (match.y * match.touches + point.y) / (match.touches + 1); match.touches++; }
+      else clusters.push({ ...point, touches: 1 });
+    }
+  }
+  return clusters.filter(v => v.touches >= 2)
+    .sort((a,b) => b.touches-a.touches).slice(0, SNR_MAX_LEVELS)
+    .map(v => ({ y: Math.round(v.y), type: v.type, touches: v.touches, price: null, label: `${v.type === "SUPPORT" ? "S" : "R"} (${v.touches}x)` }));
 }
 
 // ============================================
@@ -297,6 +267,19 @@ function detectWickRejection(candles: Candle[]): { detected: boolean; direction:
   return { detected: false, direction: "CALL", count: 0 };
 }
 
+function detectConfluence(candles: Candle[], price: number | null, isRound: boolean): { score: number; points: string[] } {
+  const latest = candles.at(-1);
+  if (!latest) return { score: 0, points: [] };
+  const points: string[] = [];
+  if (isRound && price) points.push("OCR round-number context");
+  const prior = candles.slice(-12, -1);
+  const nearTop = prior.filter(c => Math.abs(c.top - latest.top) <= SNR_CLUSTER_PROXIMITY_PX).length;
+  const nearBottom = prior.filter(c => Math.abs(c.bottom - latest.bottom) <= SNR_CLUSTER_PROXIMITY_PX).length;
+  if (nearTop >= 2) points.push("Repeated upper-area reaction (secondary S/R)");
+  if (nearBottom >= 2) points.push("Repeated lower-area reaction (secondary S/R)");
+  return { score: points.length, points };
+}
+
 // ============================================
 // HUMAN-BRAIN OTC TRAP DETECTION
 // ============================================
@@ -377,20 +360,49 @@ function extractImageMetrics(data: Uint8ClampedArray, width: number, height: num
   // Build color flow string: e.g., "GREEN→GREEN→RED"
   const colorFlow = found.slice(-6).map((c) => c.color).join("→");
 
-  // Detect a failed move beyond the recent candle range.
+  // Detect level behavior from last 3 candles
   const last3 = found.slice(-3);
   let levelBehavior: ImageMetrics["levelBehavior"] = "NONE";
-  if (last3.length >= 3) {
+
+  // Check for S/R Rejection: long wick on latest candle touching a recent extreme
+  if (last3.length >= 2) {
+    const latest = last3[last3.length - 1];
+    const prevHigh = Math.min(...last3.slice(0, -1).map((c) => c.top));
+    const prevLow = Math.max(...last3.slice(0, -1).map((c) => c.bottom));
+
+    // Upper wick rejection at resistance
+    if (latest.upperRatio > 1.5 && latest.top < prevHigh + 5) {
+      levelBehavior = "SR_REJECTION";
+    }
+    // Lower wick rejection at support
+    if (latest.lowerRatio > 1.5 && latest.bottom > prevLow - 5) {
+      levelBehavior = "SR_REJECTION";
+    }
+  }
+
+  // Check for Fake Breakout: candle broke a level but closed back inside
+  if (last3.length >= 3 && levelBehavior === "NONE") {
     const latest = last3[2];
-    const priorHigh = Math.min(last3[0].top, last3[1].top);
-    const priorLow = Math.max(last3[0].bottom, last3[1].bottom);
-    const sweptHighAndRejected = latest.top < priorHigh - 3 && latest.bodyTop > priorHigh;
-    const sweptLowAndRejected = latest.bottom > priorLow + 3 && latest.bodyBottom < priorLow;
-    if (sweptHighAndRejected || sweptLowAndRejected) levelBehavior = "RECENT_EXTREME_SWEEP";
-    if (levelBehavior === "NONE") {
-      const first2SameColor = last3[0].color === last3[1].color;
-      if (first2SameColor && last3[0].color === "GREEN" && latest.lower > latest.body * 2) levelBehavior = "EXHAUSTION_SWEEP";
-      if (first2SameColor && last3[0].color === "RED" && latest.upper > latest.body * 2) levelBehavior = "EXHAUSTION_SWEEP";
+    const range1 = last3[0];
+    if (latest.top < range1.top - 3 && latest.closeY > range1.top) {
+      levelBehavior = "FAKE_BREAKOUT";
+    }
+    if (latest.bottom > range1.bottom + 3 && latest.closeY < range1.bottom) {
+      levelBehavior = "FAKE_BREAKOUT";
+    }
+  }
+
+  // Check for Exhaustion Sweep: 3+ same-color candles then long wick reversal
+  if (last3.length >= 3 && levelBehavior === "NONE") {
+    const first2SameColor = last3[0].color === last3[1].color;
+    const latest = last3[2];
+    if (first2SameColor) {
+      if (last3[0].color === "GREEN" && latest.lower > latest.body * 2) {
+        levelBehavior = "EXHAUSTION_SWEEP";
+      }
+      if (last3[0].color === "RED" && latest.upper > latest.body * 2) {
+        levelBehavior = "EXHAUSTION_SWEEP";
+      }
     }
   }
 
@@ -424,11 +436,35 @@ const SEED_RULES: ExtractedRule[] = [
     createdAt: 0,
   },
   {
+    id: "seed-sr-rejection-bull",
+    name: "Support Rejection (Lower Wick)",
+    bodyPct: 35, upperWickPct: 15, lowerWickPct: 50,
+    colorFlow: "RED→RED→GREEN",
+    levelBehavior: "SR_REJECTION",
+    direction: "CALL",
+    trustWeight: 75,
+    occurrences: 0, wins: 0, losses: 0,
+    source: "IMAGE",
+    createdAt: 0,
+  },
+  {
+    id: "seed-sr-rejection-bear",
+    name: "Resistance Rejection (Upper Wick)",
+    bodyPct: 35, upperWickPct: 50, lowerWickPct: 15,
+    colorFlow: "GREEN→GREEN→RED",
+    levelBehavior: "SR_REJECTION",
+    direction: "PUT",
+    trustWeight: 75,
+    occurrences: 0, wins: 0, losses: 0,
+    source: "IMAGE",
+    createdAt: 0,
+  },
+  {
     id: "seed-fake-breakout-up",
-    name: "Failed Sweep above Recent Candle High",
+    name: "Fake Breakout above Resistance",
     bodyPct: 50, upperWickPct: 25, lowerWickPct: 10,
     colorFlow: "GREEN→RED→RED",
-    levelBehavior: "RECENT_EXTREME_SWEEP",
+    levelBehavior: "FAKE_BREAKOUT",
     direction: "PUT",
     trustWeight: 72,
     occurrences: 0, wins: 0, losses: 0,
@@ -437,10 +473,10 @@ const SEED_RULES: ExtractedRule[] = [
   },
   {
     id: "seed-fake-breakout-down",
-    name: "Failed Sweep below Recent Candle Low",
+    name: "Fake Breakout below Support",
     bodyPct: 50, upperWickPct: 10, lowerWickPct: 25,
     colorFlow: "RED→GREEN→GREEN",
-    levelBehavior: "RECENT_EXTREME_SWEEP",
+    levelBehavior: "FAKE_BREAKOUT",
     direction: "CALL",
     trustWeight: 72,
     occurrences: 0, wins: 0, losses: 0,
@@ -507,13 +543,16 @@ function detectExtractedRules(candles: Candle[], rules: ExtractedRule[]): { dete
     const lowerDiff = Math.abs(rule.lowerWickPct - liveLowerPct);
     if (lowerDiff < 15) score += (15 - lowerDiff) * 0.5;
 
-    // Candle-only behaviour match.
+    // Level behavior match
     if (rule.levelBehavior !== "NONE") {
-      if (rule.levelBehavior === "RECENT_EXTREME_SWEEP") {
-        const priorHigh = Math.min(last3[0].top, last3[1].top);
-        const priorLow = Math.max(last3[0].bottom, last3[1].bottom);
-        if ((latest.top < priorHigh - 3 && latest.bodyTop > priorHigh) ||
-            (latest.bottom > priorLow + 3 && latest.bodyBottom < priorLow)) score += 20;
+      if (rule.levelBehavior === "SR_REJECTION") {
+        if (rule.direction === "CALL" && latest.lowerRatio > 1.5) score += 20;
+        if (rule.direction === "PUT" && latest.upperRatio > 1.5) score += 20;
+      }
+      if (rule.levelBehavior === "FAKE_BREAKOUT") {
+        const priorRange = last3[0];
+        if ((latest.top < priorRange.top - 3 && latest.bodyTop > priorRange.top) ||
+            (latest.bottom > priorRange.bottom + 3 && latest.bodyBottom < priorRange.bottom)) score += 20;
       }
       if (rule.levelBehavior === "EXHAUSTION_SWEEP") {
         const first2 = last3.slice(0, 2);
@@ -646,22 +685,6 @@ function detectCandles(data: Uint8ClampedArray, width: number, height: number): 
     !arr.some((other,j)=>j!==i && other.x<=c.x && other.x+other.width>=c.x+c.width && other.width>c.width+2));
 }
 
-// Candle-only market condition filter. Pixel-derived ranges are relative visual measures,
-// not exchange OHLC or a guarantee of market direction.
-function classifyMarketCondition(candles: Candle[]): "TRENDING" | "SIDEWAYS" | "CHOPPY" | "INSUFFICIENT" {
-  const recent = candles.slice(-8);
-  if (recent.length < 8) return "INSUFFICIENT";
-  const directions = recent.map(c => c.color === "GREEN" ? 1 : c.color === "RED" ? -1 : 0);
-  const flips = directions.slice(1).filter((v, i) => v !== directions[i] && v !== 0 && directions[i] !== 0).length;
-  const directionalShare = Math.abs(directions.reduce((a, b) => a + b, 0)) / directions.length;
-  const avgBody = recent.reduce((sum, c) => sum + c.body, 0) / recent.length;
-  const avgRange = recent.reduce((sum, c) => sum + Math.max(1, c.bottom - c.top), 0) / recent.length;
-  const bodyRatio = avgBody / Math.max(1, avgRange);
-  if (flips >= 6 || (flips >= 5 && directionalShare < 0.25)) return "CHOPPY";
-  if (directionalShare >= 0.5 && bodyRatio >= 0.28) return "TRENDING";
-  return "SIDEWAYS";
-}
-
 // ============================================
 // MAIN COMPONENT
 // ============================================
@@ -673,15 +696,17 @@ export default function OTCMarketDashboard() {
   const [signal, setSignal] = useState<Signal>("WAIT");
   const [status, setStatus] = useState("TRADER_YODHA_X_AI OTC Engine Ready. Connect Quotex / ExpertOption OTC screen.");
   const [ocrText, setOcrText] = useState("Searching...");
+  const [round, setRound] = useState(false);
   const [countdown, setCountdown] = useState(60);
   const [reversed, setReversed] = useState(false);
   const [scanCount, setScanCount] = useState(0);
+  const [snrLevels, setSnrLevels] = useState<SNRLevel[]>([]);
   const [imageUploading, setImageUploading] = useState(false);
   const [imageMetrics, setImageMetrics] = useState<ImageMetrics | null>(null);
   const [extractedRulesList, setExtractedRulesList] = useState<ExtractedRule[]>([]);
   const [analysis, setAnalysis] = useState<{
     candles: Candle[]; price: number; confidence: number; sequence: string[];
-    indicators: Indicators; patterns: PatternFlags; marketCondition: "TRENDING" | "SIDEWAYS" | "CHOPPY" | "INSUFFICIENT";
+    indicators: Indicators; patterns: PatternFlags;
     reversed: boolean; reasons: string[];
   } | null>(null);
   const [stats, setStats] = useState({
@@ -707,7 +732,6 @@ export default function OTCMarketDashboard() {
   const lastLearnedCandleId = useRef(0);
   const lastAutoScanAt = useRef(0);
   const pending = useRef<Signal | null>(null);
-  const pendingTargetMinuteStart = useRef<number | null>(null);
   const lastSignalMinute = useRef(-1);
   const deepScanActive = useRef(false);
   const scanIterations = useRef(0);
@@ -816,7 +840,9 @@ export default function OTCMarketDashboard() {
       const price = values.at(-1);
       if (price) {
         prices.current = [...prices.current, price].slice(-MAX_CANDLES);
-        setOcrText(price.toFixed(5));
+        const isRound = roundNumber(price);
+        setOcrText(`${price.toFixed(5)}${isRound ? " [ROUND SNR]" : ""}`);
+        setRound(isRound);
         return price;
       }
     } catch { /* keep last price */ }
@@ -824,7 +850,7 @@ export default function OTCMarketDashboard() {
   }, [scaledRoi]);
 
   // Paint detected candle boxes; no ZigZag or swing-structure overlays.
-  const paint = useCallback((found: Candle[]) => {
+  const paint = useCallback((found: Candle[], snr: SNRLevel[]) => {
     const canvas=overlayRef.current, video=videoRef.current;
     if (!canvas || !video) return;
     canvas.width=video.videoWidth || canvas.clientWidth;
@@ -832,6 +858,12 @@ export default function OTCMarketDashboard() {
     const ctx=canvas.getContext("2d"); if (!ctx) return;
     ctx.clearRect(0,0,canvas.width,canvas.height);
     const box=scaledRoi(); ctx.save(); ctx.translate(box.x,box.y);
+    snr.forEach(level=>{
+      ctx.strokeStyle=level.type==="RESISTANCE"?"#f87171":"#4ade80";
+      ctx.lineWidth=1; ctx.setLineDash([5,5]); ctx.beginPath();
+      ctx.moveTo(0,level.y); ctx.lineTo(box.width,level.y); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle=ctx.strokeStyle; ctx.font="10px monospace"; ctx.fillText(`${level.label} · context`,4,level.y-3);
+    });
     found.forEach(c=>{
       ctx.strokeStyle=c.color==="GREEN"?"#84cc16":"#f43f5e";
       ctx.lineWidth=1.5; ctx.strokeRect(c.x,c.bodyTop,c.width,Math.max(2,c.body));
@@ -841,7 +873,7 @@ export default function OTCMarketDashboard() {
     ctx.restore();
   },[scaledRoi]);
 
-  // Analyze a single frame: detect candle shapes, learn, paint
+  // Analyze a single frame: detect candles, secondary S/R, learn, paint
   const analyzeFrame = useCallback(async () => {
     if (busy.current || !videoRef.current || !canvasRef.current) return;
     busy.current = true;
@@ -860,6 +892,10 @@ export default function OTCMarketDashboard() {
       });
       candles.current = candles.current.slice(-MAX_CANDLES);
 
+      // Secondary S/R context only; candle traps remain the primary engine.
+      const levels = calculateSNRLevels(candles.current);
+      setSnrLevels(levels);
+
       const latest = candles.current.at(-1);
       if (latest) {
         // A new right-edge candle means the previous right-edge candle is closed.
@@ -872,7 +908,7 @@ export default function OTCMarketDashboard() {
       }
 
       void readPrice(context);
-      paint(found.map(item => candles.current.find(c => c.x === item.x) ?? item));
+      paint(found.map(item => candles.current.find(c => c.x === item.x) ?? item), levels);
     } finally { busy.current = false; }
   }, [learn, paint, readPrice, saveBrain, scaledRoi, updateStats]);
 
@@ -887,7 +923,7 @@ export default function OTCMarketDashboard() {
 
   const disconnect = () => {
     stream?.getTracks().forEach((track) => track.stop());
-    setStream(null); setActive(false); setSignal("WAIT"); pending.current = null; pendingTargetMinuteStart.current = null;
+    setStream(null); setActive(false); setSignal("WAIT"); pending.current = null;
     deepScanActive.current = false;
   };
 
@@ -915,7 +951,6 @@ export default function OTCMarketDashboard() {
     }
 
     const latest = recent.at(-1)!;
-    const marketCondition = classifyMarketCondition(allCandles);
     const technical = getIndicators(prices.current);
     const memory = recent.length === 5 ? brain.current.memories.find((item) => item.key === recent.map(token).join(">")) ?? null : null;
 
@@ -923,6 +958,7 @@ export default function OTCMarketDashboard() {
       sequential7: detectSequential7(allCandles, brain.current),
       breakdown: detectBreakdown(allCandles),
       wickRejection: detectWickRejection(allCandles),
+      confluence: detectConfluence(allCandles, price, round),
       trap: detectTraps(allCandles),
       autoPrediction: getAutoPrediction(allCandles, brain.current),
       extractedRule: detectExtractedRules(allCandles, brain.current.extractedRules),
@@ -950,6 +986,8 @@ export default function OTCMarketDashboard() {
       if (patterns.wickRejection.direction === "CALL") { call += 3; reasons.push("3-candle lower wick rejection"); }
       else { put += 3; reasons.push("3-candle upper wick rejection"); }
     }
+    // S/R and round-number context are deliberately weak; never trigger alone.
+    if (patterns.confluence.score >= 2) reasons.push(`secondary context (${patterns.confluence.points.join(" + ")})`);
     if (patterns.trap.detected) {
       if (patterns.trap.direction === "CALL") { call += 7; reasons.push(`HIGH-PRIORITY TRAP (${patterns.trap.score}/100): ${patterns.trap.type} → CALL`); }
       else { put += 7; reasons.push(`HIGH-PRIORITY TRAP (${patterns.trap.score}/100): ${patterns.trap.type} → PUT`); }
@@ -983,11 +1021,6 @@ export default function OTCMarketDashboard() {
       const alignedScore = trapSide === "CALL" ? call : put;
       nextSignal = opposingScore > alignedScore + 3 ? "WAIT" : trapSide;
     }
-    // The market-condition safety gate is final and cannot be overridden by a trap score.
-    if (marketCondition === "CHOPPY" || marketCondition === "INSUFFICIENT") {
-      nextSignal = "WAIT";
-      reasons.push(`Market filter: ${marketCondition} — no entry`);
-    }
     const confidence = total ? (Math.max(call, put) / total) * 100 : 0;
     let signalReversed = false;
 
@@ -998,23 +1031,20 @@ export default function OTCMarketDashboard() {
       reasons.push("** REVERSE LOGIC ACTIVATED ** (pattern loss streak detected — signal flipped)");
     }
 
-    setAnalysis({ candles: recent, price, confidence, sequence: recent.map(token), indicators: technical, patterns, marketCondition, reversed: signalReversed, reasons });
+    setAnalysis({ candles: recent, price, confidence, sequence: recent.map(token), indicators: technical, patterns, reversed: signalReversed, reasons });
     setReversed(signalReversed);
     pending.current = nextSignal === "WAIT" ? null : nextSignal;
-    pendingTargetMinuteStart.current = pending.current
-      ? (Math.floor(Date.now() / 60000) + 1) * 60000
-      : null;
 
     const trapText = patterns.trap.detected ? ` | TRAP: ${patterns.trap.type}` : "";
     const reverseText = signalReversed ? " | REVERSED" : "";
     const autoText = patterns.autoPrediction.prediction !== "WAIT" ? ` | AUTO: ${patterns.autoPrediction.prediction}` : "";
     const ruleText = patterns.extractedRule.detected ? ` | IMG-RULE: ${patterns.extractedRule.rule}` : "";
     const confidenceLabel = nextSignal !== "WAIT" && confidence < 60 ? "LOW CONFIDENCE" : "CONFIDENCE OK";
-    setStatus(`1M OTC analysis complete: ${nextSignal} | MARKET: ${marketCondition} | ${confidenceLabel} | ${confidence.toFixed(1)}% evidence balance | price ${price.toFixed(5)}${patterns.trap.detected ? ` | TRAP ${patterns.trap.score}/100` : ""}${trapText}${autoText}${ruleText}${reverseText}`);
+    setStatus(`1M OTC analysis complete: ${nextSignal} | ${confidenceLabel} | ${confidence.toFixed(1)}% evidence balance | price ${price.toFixed(5)}${patterns.trap.detected ? ` | TRAP ${patterns.trap.score}/100` : ""}${trapText}${autoText}${ruleText}${reverseText}`);
 
     deepScanActive.current = false;
     setScanning(false);
-  }, []);
+  }, [round]);
 
   // ============================================
   // DYNAMIC CONTINUOUS OTC TRAP SCAN LOOP
@@ -1066,7 +1096,7 @@ export default function OTCMarketDashboard() {
   };
 
   // ============================================
-  // 1-MINUTE CANDLE BOUNDARY ENTRY TIMING (local clock fallback)
+  // 1-MINUTE CANDLE BOUNDARY ENTRY TIMING (local clock approximation)
   // ============================================
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -1075,23 +1105,16 @@ export default function OTCMarketDashboard() {
       const ms = now.getMilliseconds();
       setCountdown(Math.ceil(OTC_CANDLE_SECONDS - seconds - ms / 1000));
 
-      if (pending.current && pendingTargetMinuteStart.current != null && now.getTime() >= pendingTargetMinuteStart.current) {
-        const targetStart = pendingTargetMinuteStart.current;
-        const elapsedInTargetMinute = now.getTime() - targetStart;
-        if (elapsedInTargetMinute <= 5000 && lastSignalMinute.current !== now.getMinutes()) {
-          lastSignalMinute.current = now.getMinutes();
-          setSignal(pending.current);
-          setStatus(`TRADER_YODHA_X_AI signal active: ${pending.current} — released at ${Math.floor(elapsedInTargetMinute / 1000)}s of the next local-clock minute. Broker candle synchronization is not available from screen capture.`);
-        } else {
-          setSignal("WAIT");
-          setStatus("Signal skipped: the next candle entry window was missed. Waiting for a fresh analysis.");
-        }
+      if (seconds >= 0 && seconds <= 5 && pending.current && lastSignalMinute.current !== now.getMinutes()) {
+        lastSignalMinute.current = now.getMinutes();
+        setSignal(pending.current);
+        setStatus(`TRADER_YODHA_X_AI signal active: ${pending.current} — entered at 0${seconds}s of new candle.`);
         pending.current = null;
-        pendingTargetMinuteStart.current = null;
       }
 
       // Run a deep trap scan on every 1-minute candle, starting early enough
-      // to finish before the next boundary. The broker candle timer is not read by this screen-capture implementation; local system time is only a best-effort fallback. Verify it against the broker chart before live use.
+      // to finish before the next boundary. The screen-share timer is not exposed
+      // by every broker, so this uses the local minute as a best-effort fallback.
       if (active && seconds >= 42 && seconds <= 44 && !deepScanActive.current && now.getTime() - lastAutoScanAt.current >= 55000) {
         lastAutoScanAt.current = now.getTime();
         void runContinuousScan(false);
@@ -1156,7 +1179,7 @@ export default function OTCMarketDashboard() {
         <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
           <div>
             <h1 className="text-2xl font-bold text-cyan-400 tracking-wider">TRADER YODHA X AI</h1>
-            <p className="text-slate-500 text-sm">Candle-by-Candle Trap Intelligence — Multi-Frame Scan + Adaptive Pattern Learning</p>
+            <p className="text-slate-500 text-sm">Candle-by-Candle Trap Intelligence — 120s Scan + Adaptive Pattern Learning</p>
           </div>
           <div className="flex items-center gap-3">
             <div className="text-right mr-2">
@@ -1206,7 +1229,7 @@ export default function OTCMarketDashboard() {
               <h3 className="text-xs font-bold text-slate-400 uppercase mb-3 tracking-wider font-mono">OCR Telemetry</h3>
               <div className="flex justify-between text-xs font-mono">
                 <span className="text-slate-500">Price:</span>
-                <span className="text-cyan-400 font-bold">{ocrText}</span>
+                <span className={round ? "text-emerald-400 font-bold" : "text-cyan-400 font-bold"}>{ocrText}</span>
               </div>
               <div className="flex justify-between text-xs font-mono mt-2">
                 <span className="text-slate-500">Data source:</span><span>Live OTC screen</span>
@@ -1221,6 +1244,7 @@ export default function OTCMarketDashboard() {
                   ["Candles", stats.candles, "text-cyan-400"],
                   ["Patterns", stats.memories, "text-amber-400"],
                   ["Auto Patterns", stats.autoPatterns, "text-fuchsia-400"],
+                  ["S/R Levels", snrLevels.length, "text-rose-400"],
                 ].map(([label, value, color]) => (
                   <div key={String(label)} className="bg-[#020617] p-3 rounded">
                     <div className="text-slate-500">{label}</div>
@@ -1229,6 +1253,32 @@ export default function OTCMarketDashboard() {
                 ))}
               </div>
             </div>
+
+            {/* AUTO S/R LEVELS — NEW */}
+            {active && snrLevels.length > 0 && (
+              <div className={card}>
+                <h3 className="text-xs font-bold text-slate-400 uppercase mb-3 tracking-wider font-mono flex items-center gap-2">
+                  <Layers className="w-3 h-3 text-rose-400" />
+                  Auto Horizontal S/R Levels
+                </h3>
+                <div className="space-y-1.5 text-xs font-mono max-h-48 overflow-y-auto">
+                  {snrLevels.map((level, i) => (
+                    <div key={i} className="flex items-center justify-between px-2 py-1.5 rounded bg-[#020617]">
+                      <div className="flex items-center gap-2">
+                        <span className={`w-2 h-2 rounded-full ${level.type === "RESISTANCE" ? "bg-red-400" : "bg-emerald-400"}`} />
+                        <span className={level.type === "RESISTANCE" ? "text-red-400" : "text-emerald-400"}>
+                          {level.type === "RESISTANCE" ? "Resistance" : "Support"}
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-slate-300">{level.price ? level.price.toFixed(5) : `y:${level.y}`}</span>
+                        <span className="text-slate-500 ml-2">({level.touches}x)</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* PATTERN DETECTION */}
             {analysis && (
@@ -1258,6 +1308,13 @@ export default function OTCMarketDashboard() {
                     <span className="text-slate-400">3-Wick Rejection:</span>
                     <span className={analysis.patterns.wickRejection.detected ? (analysis.patterns.wickRejection.direction === "CALL" ? "text-emerald-400 font-bold" : "text-red-400 font-bold") : "text-slate-600"}>
                       {analysis.patterns.wickRejection.detected ? `${analysis.patterns.wickRejection.direction} (${analysis.patterns.wickRejection.count}x)` : "None"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Zap className={`w-4 h-4 ${analysis.patterns.confluence.score >= 2 ? "text-yellow-400" : "text-slate-600"}`} />
+                    <span className="text-slate-400">Confluence:</span>
+                    <span className={analysis.patterns.confluence.score >= 2 ? "text-yellow-400 font-bold" : "text-slate-600"}>
+                      {analysis.patterns.confluence.score >= 2 ? `${analysis.patterns.confluence.score}x — ${analysis.patterns.confluence.points.join(" + ")}` : `${analysis.patterns.confluence.score}x`}
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1295,12 +1352,11 @@ export default function OTCMarketDashboard() {
                 <h3 className="text-xs font-bold text-slate-400 uppercase mb-3 tracking-wider font-mono">Live Analysis</h3>
                 <div className="text-xs text-slate-300 space-y-2 font-mono">
                   <div>Latest: #{latest?.id} {latest?.shape}</div>
-                  <div>Price: {priceText(analysis.price)} </div>
+                  <div>Price: {priceText(analysis.price)} {round ? "ROUND SNR" : ""}</div>
                   <div>Candle sequence: {analysis.sequence.length} recent candles</div>
                   <div>Sequence: <span className="text-cyan-300 break-all">{analysis.sequence.join(" → ")}</span></div>
                   <div>Evidence: <span className="text-emerald-400">{analysis.confidence.toFixed(1)}%</span></div>
-                  <div>Market condition: <span className="text-amber-300">{analysis.marketCondition}</span></div>
-                  <div>RSI14 (OCR price samples): {analysis.indicators.rsi14 == null ? "—" : analysis.indicators.rsi14.toFixed(1)}</div>
+                  <div>RSI14: {analysis.indicators.rsi14 == null ? "—" : analysis.indicators.rsi14.toFixed(1)}</div>
                   <div className="text-slate-400">{analysis.reasons.join(" • ")}</div>
                 </div>
               </div>
@@ -1311,7 +1367,7 @@ export default function OTCMarketDashboard() {
           <div className="lg:col-span-2 space-y-4">
             <div className={card}>
               <div className="flex items-center justify-between mb-3">
-                <span className="text-xs font-bold text-slate-400">OTC CHART + CANDLE VISION + TRAP ANALYSIS</span>
+                <span className="text-xs font-bold text-slate-400">OTC CHART + CANDLE VISION + SECONDARY S/R CONTEXT</span>
                 {active && <button onClick={() => setLocked((v) => !v)} className="px-3 py-1 rounded text-xs font-bold text-cyan-400 bg-cyan-900/60">{locked ? "ROI Locked" : "Drag / Resize ROI"}</button>}
               </div>
               <div ref={containerRef} className="bg-[#020617] rounded-lg aspect-video flex items-center justify-center overflow-hidden border border-slate-900 relative select-none">
@@ -1342,7 +1398,7 @@ export default function OTCMarketDashboard() {
             <div className={`${card} p-6`}>
               <div className="flex items-center justify-between mb-4">
                 <span className="px-3 py-1 bg-amber-900/50 text-amber-300 text-xs font-bold rounded">TRADER YODHA X — OTC TRAP-FIRST SIGNAL ENGINE</span>
-                <span className="text-xs text-slate-500 font-mono flex items-center gap-1"><Activity className="w-3 h-3" />1-Minute Candle-Confirmed Trap Scan</span>
+                <span className="text-xs text-slate-500 font-mono flex items-center gap-1"><Activity className="w-3 h-3" />1-Minute Deep Trap Scan</span>
               </div>
               <div className="text-center py-8">
                 <div className={`inline-block px-14 py-6 rounded-2xl text-6xl font-black tracking-widest border-4 ${signal === "CALL" ? "bg-emerald-500/10 border-emerald-400 text-emerald-400" : signal === "PUT" ? "bg-red-500/10 border-red-400 text-red-400" : "bg-slate-800 border-slate-700 text-slate-600"}`}>
