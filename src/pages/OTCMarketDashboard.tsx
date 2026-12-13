@@ -1,6 +1,78 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { createWorker } from "tesseract.js";
 import { Loader2, AlertTriangle, TrendingUp, TrendingDown, Shield, Activity } from "lucide-react";
+import { getBrain, loadSharedBrain, persistSharedBrain } from "@/brain/brainStore";
+import type { Brain, Candle, Memory, Signal, Outcome, ExtractedRule, ImageMetrics, PatternFlags } from "@/brain/brainTypes";
+import {
+  token, microToken, autoLearn, getAutoPrediction,
+  detectSequential7, detectBreakdown, detectWickRejection, detectTraps,
+  detectCandles, extractImageMetrics, detectExtractedRules, generateVariant,
+  AUTO_PATTERN_MIN_LENGTH, AUTO_PATTERN_MAX_LENGTH, REVERSE_LOSS_STREAK,
+} from "@/brain/brainEngine";
+import { useNavigate } from "react-router-dom";
+import { Brain as BrainIcon } from "lucide-react";
+
+// ============================================
+// LOCAL VIEW TYPES (OTC-specific)
+// ============================================
+
+type Indicators = { rsi14: number | null };
+
+// ============================================
+// CONSTANTS — OTC Optimized
+// ============================================
+
+const MAX_CANDLES = 120;
+const WICK_REJECTION_RATIO = 1.5;
+const WICK_REJECTION_COUNT = 3;
+const REVERSE_LOSS_STREAK_OTC = REVERSE_LOSS_STREAK;
+
+const SCAN_INTERVAL_MS = 250;
+const MANUAL_SCAN_ITERATIONS = 15;
+const AUTO_SCAN_MAX_ITERATIONS = 60;
+const OTC_CANDLE_SECONDS = 60;
+
+const priceText = (p: number | null) => (p == null ? "—" : p.toFixed(5));
+const card = "bg-[#0f172a] rounded-xl p-5 border border-slate-800";
+
+// ============================================
+// INDICATORS — RSI14 only
+// ============================================
+
+function getIndicators(values: number[]): Indicators {
+  if (!values.length) return { rsi14: null };
+  const recent = values.slice(-15);
+  let gain = 0;
+  let loss = 0;
+  for (let i = 1; i < recent.length; i++) {
+    const delta = recent[i] - recent[i - 1];
+    if (delta >= 0) gain += delta;
+    else loss += Math.abs(delta);
+  }
+  const rsi14 =
+    recent.length === 15
+      ? loss === 0
+        ? 100
+        : 100 - 100 / (1 + gain / loss)
+      : null;
+  return { rsi14 };
+}
+
+// Candle-only market condition filter. Pixel-derived ranges are relative visual measures,
+// not exchange OHLC or a guarantee of market direction.
+function classifyMarketCondition(candles: Candle[]): "TRENDING" | "SIDEWAYS" | "CHOPPY" | "INSUFFICIENT" {
+  const recent = candles.slice(-8);
+  if (recent.length < 8) return "INSUFFICIENT";
+  const directions = recent.map(c => c.color === "GREEN" ? 1 : c.color === "RED" ? -1 : 0);
+  const flips = directions.slice(1).filter((v, i) => v !== directions[i] && v !== 0 && directions[i] !== 0).length;
+  const directionalShare = Math.abs(directions.reduce((a, b) => a + b, 0)) / directions.length;
+  const avgBody = recent.reduce((sum, c) => sum + c.body, 0) / recent.length;
+  const avgRange = recent.reduce((sum, c) => sum + Math.max(1, c.bottom - c.top), 0) / recent.length;
+  const bodyRatio = avgBody / Math.max(1, avgRange);
+  if (flips >= 6 || (flips >= 5 && directionalShare < 0.25)) return "CHOPPY";
+  if (directionalShare >= 0.5 && bodyRatio >= 0.28) return "TRENDING";
+  return "SIDEWAYS";
+}
 
 // ============================================
 // TYPES
@@ -46,14 +118,7 @@ type Brain = {
 
 type Indicators = { rsi14: number | null };
 
-type PatternFlags = {
-  sequential7: { detected: boolean; prediction: Signal; confidence: number };
-  breakdown: { detected: boolean; direction: "CALL" | "PUT"; level: string };
-  wickRejection: { detected: boolean; direction: "CALL" | "PUT"; count: number };
-  trap: { detected: boolean; type: string; direction: "CALL" | "PUT"; score: number; confirmations: string[] };
-  autoPrediction: { prediction: Signal; confidence: number; matched: string };
-  extractedRule: { detected: boolean; rule: string; direction: "CALL" | "PUT"; confidence: number };
-};
+
 
 // Image-extracted pattern with exact visual metrics
 type ExtractedRule = {
